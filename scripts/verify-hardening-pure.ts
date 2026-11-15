@@ -83,6 +83,7 @@ t('mcp not listed denied', () => decide(agent({ permissions: { fs: 'none', netwo
 t('mcp listed + network false denied', () => decide(agent({ mcpServers: ['gh'] }), tool('mcp.gh.list', 'network')).decision === 'deny');
 t('mcp listed + network true asks', () => decide(agent({ mcpServers: ['gh'], permissions: { fs: 'none', network: true, shell: 'deny' } }), tool('mcp.gh.list', 'network')).decision === 'ask');
 t('mcp bad server name denied', () => decide(agent({ mcpServers: ['G H'] }), tool('mcp.G H.x', 'network')).decision === 'deny');
+t('mcp invalid server name denied with network enabled', () => decide(agent({ mcpServers: ['G H'], permissions: { fs: 'none', network: true, shell: 'deny' } }), tool('mcp.G H.x', 'network')).decision === 'deny');
 t('mcpServerOf parses dotted tool names', () => {
   if (!gate.mcpServerOf) throw new Error('old gate does not export mcpServerOf (patch replaces gate.ts)');
   return gate.mcpServerOf('mcp.gh.a.b') === 'gh' && gate.mcpServerOf('mcp.gh') === null;
