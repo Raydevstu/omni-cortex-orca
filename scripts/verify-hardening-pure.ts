@@ -23,7 +23,28 @@ if (!process.env.DATABASE_URL || !process.env.DATABASE_URL.includes('verify-runt
   process.exit(2);
 }
 
+// ---------- DB path hygiene: prove the client opened THIS worktree's scratch file ----------
+// Same check as verify-runtime.ts: a relative SQLite URL is resolved by the GENERATED
+// client against the schema dir it was built from, so a stale client can silently
+// point at another checkout's DB file.
+{
+  const rows = await db.$queryRawUnsafe<Array<{ name: string; file: string }>>(
+    'SELECT name, file FROM pragma_database_list'
+  );
+  const mainFile = rows.find((r) => r.name === 'main')?.file ?? '(no main file)';
+  const expectedFile = `${process.cwd().replace(/\/+$/, '')}/prisma/db/verify-runtime.db`;
+  console.log(`DB check: DATABASE_URL=${process.env.DATABASE_URL}`);
+  console.log(`DB check: client main database file = ${mainFile}`);
+  if (mainFile !== expectedFile) {
+    console.error(
+      `SAFETY: aborting — the client is not on the scratch DB (${expectedFile}). Run "bunx prisma generate" in this worktree.`
+    );
+    process.exit(2);
+  }
+}
+
 import { z } from 'zod';
+import { db } from '@/lib/db';
 import { checkDelegation } from '@/lib/runtime/delegation';
 import { redactDeep, sanitizeEcho } from '@/lib/runtime/redact';
 import { redactSecretsInText } from '@/lib/privacy-redactor';

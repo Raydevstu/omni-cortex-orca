@@ -1,7 +1,7 @@
 // Hardening verification harness for the Pillar 1-2 agent runtime.
 //
 // Run with (scratch DB — the script refuses to run against anything else):
-//   rm -f db/verify-runtime.db*
+//   rm -f prisma/db/verify-runtime.db*
 //   DATABASE_URL="file:./db/verify-runtime.db" bunx prisma db push --skip-generate
 //   DATABASE_URL="file:./db/verify-runtime.db" bun scripts/verify-runtime.ts
 //
@@ -41,6 +41,25 @@ import { ProviderRouter, type Msg, type ProviderConfig } from '@/lib/providers/r
 if (!process.env.DATABASE_URL || !process.env.DATABASE_URL.includes('verify-runtime')) {
   console.error('SAFETY: refusing to run — set DATABASE_URL to the scratch verify-runtime.db');
   process.exit(2);
+}
+
+// ---------- DB path hygiene: prove the client opened THIS worktree's scratch file ----------
+// A relative SQLite URL is resolved by the GENERATED client against the schema dir it
+// was built from; a stale client can silently point at another checkout's DB file.
+{
+  const rows = await db.$queryRawUnsafe<Array<{ name: string; file: string }>>(
+    'SELECT name, file FROM pragma_database_list'
+  );
+  const mainFile = rows.find((r) => r.name === 'main')?.file ?? '(no main file)';
+  const expectedFile = `${process.cwd().replace(/\/+$/, '')}/prisma/db/verify-runtime.db`;
+  console.log(`DB check: DATABASE_URL=${process.env.DATABASE_URL}`);
+  console.log(`DB check: client main database file = ${mainFile}`);
+  if (mainFile !== expectedFile) {
+    console.error(
+      `SAFETY: aborting — the client is not on the scratch DB (${expectedFile}). Run "bunx prisma generate" in this worktree.`
+    );
+    process.exit(2);
+  }
 }
 
 // ---------- tiny harness ----------
