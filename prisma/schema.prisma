@@ -68,3 +68,83 @@ model AuditEvent {
   details    String
   createdAt  String
 }
+
+// ----- CORTEX Pillar 1-2 agent runtime (blueprint step 0) -----
+
+model AgentRun {
+  id          String   @id @default(cuid())
+  agentId     String
+  parentRunId String?
+  depth       Int      @default(0)
+  task        String
+  status      String // planning|awaiting_plan|running|awaiting_tool|succeeded|failed|cancelled
+  plan        String?
+  budgetJson  String
+  stateJson   String   @default("{}") // projectId, pendingToolCall, judgeRounds
+  tokensUsed  Int      @default(0)
+  costUsd     Float    @default(0)
+  result      String?
+  error       String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  steps       RunStep[]
+  checkpoints Checkpoint[]
+  artifacts   Artifact[]
+  @@index([status])
+  @@index([parentRunId])
+}
+
+model RunStep {
+  id         String   @id @default(cuid())
+  runId      String
+  idx        Int
+  kind       String // model|tool|plan|judge|delegate|compact
+  name       String?
+  inputJson  String
+  outputJson String
+  decision   String? // allow|ask|deny
+  tokens     Int      @default(0)
+  costUsd    Float    @default(0)
+  latencyMs  Int      @default(0)
+  createdAt  DateTime @default(now())
+  run        AgentRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  @@unique([runId, idx])
+}
+
+model Checkpoint {
+  id         String    @id @default(cuid())
+  runId      String
+  stepIdx    Int
+  tool       String
+  targetId   String
+  beforeJson String
+  restoredAt DateTime?
+  createdAt  DateTime  @default(now())
+  run        AgentRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  @@index([runId])
+}
+
+model Artifact {
+  id        String   @id @default(cuid())
+  runId     String
+  key       String // stable id across versions
+  version   Int
+  title     String
+  kind      String // markdown|code|mermaid
+  content   String
+  createdAt DateTime @default(now())
+  run       AgentRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  @@unique([runId, key, version])
+}
+
+model PermissionAudit {
+  id        String   @id @default(cuid())
+  runId     String
+  agentId   String
+  tool      String
+  decision  String
+  reason    String
+  argsHash  String
+  createdAt DateTime @default(now())
+  @@index([runId])
+}

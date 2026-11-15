@@ -6,6 +6,7 @@ import {
   Bot,
   Brain,
   ChevronDown,
+  Cpu,
   FolderKanban,
   Home,
   MessageSquare,
@@ -45,6 +46,7 @@ import { BrowserToolsSidebar } from './BrowserToolsSidebar';
 import { HomeModule } from './modules/HomeModule';
 import { ChatModule } from './modules/ChatModule';
 import { AgentsModule } from './modules/AgentsModule';
+import { RuntimeModule } from './modules/RuntimeModule';
 import { KnowledgeModule } from './modules/KnowledgeModule';
 import { ProjectsModule } from './modules/ProjectsModule';
 import { WorkflowsModule } from './modules/WorkflowsModule';
@@ -58,6 +60,7 @@ const NAV_ICONS: Record<NavIconName, React.ReactNode> = {
   home: <Home className="w-[18px] h-[18px]" />,
   chat: <MessageSquare className="w-[18px] h-[18px]" />,
   agents: <Bot className="w-[18px] h-[18px]" />,
+  runtime: <Cpu className="w-[18px] h-[18px]" />,
   knowledge: <Brain className="w-[18px] h-[18px]" />,
   projects: <FolderKanban className="w-[18px] h-[18px]" />,
   workflows: <Zap className="w-[18px] h-[18px]" />,
@@ -82,6 +85,8 @@ export function CortexShell() {
   const [browserToolsWidth, setBrowserToolsWidth] = useState(400);
   const [runLogOpen, setRunLogOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [runtimeRunId, setRuntimeRunId] = useState<string | null>(null);
+  const [runtimeAgentId, setRuntimeAgentId] = useState<string | null>(null);
   const [inspectorTarget, setInspectorTarget] = useState<InspectorTarget>({
     kind: 'chat',
     chatId: INITIAL_CORTEX_STATE.chats[0].id,
@@ -185,12 +190,18 @@ export function CortexShell() {
         inspector?: InspectorTarget;
         chatId?: string;
         projectId?: string | null;
+        runId?: string;
+        runtimeAgentId?: string;
       }
     ) => {
       setActiveModule(mod);
       if (opts?.knowledgeTab) setKnowledgeTab(opts.knowledgeTab);
       if (opts?.chatId) setActiveChatId(opts.chatId);
       if (opts?.projectId) setSelectedProjectId(opts.projectId);
+      if (mod === 'runtime') {
+        if (opts?.runId !== undefined) setRuntimeRunId(opts.runId);
+        if (opts?.runtimeAgentId !== undefined) setRuntimeAgentId(opts.runtimeAgentId);
+      }
       if (opts?.inspector) {
         setInspectorTarget(opts.inspector);
         if (opts.inspector.kind === 'brain') setSelectedBrainId(opts.inspector.itemId);
@@ -339,6 +350,46 @@ export function CortexShell() {
     setActiveChatId(INITIAL_CORTEX_STATE.chats[0].id);
   }, []);
 
+  // Ctrl+K actions: "Run agent X" creates a real durable run via POST /api/runs.
+  const handleStartRuntimeRun = useCallback(
+    async (agentId: string): Promise<string | null> => {
+      try {
+        const r = await fetch('/api/runs', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            agentId,
+            task: 'Introduce yourself, summarize what your granted tools can do, and finish with one concrete suggestion.',
+            projectId: null,
+          }),
+        });
+        const j = (await r.json()) as { id?: string; error?: string };
+        if (!r.ok || !j.id) throw new Error(j.error ?? `HTTP ${r.status}`);
+        setRuntimeRunId(j.id);
+        setRuntimeAgentId(agentId);
+        setActiveModule('runtime');
+        addLog({
+          source: 'Agent',
+          level: 'info',
+          message: `Command palette started run ${j.id.slice(0, 8)} (${agentId})`,
+          detail: 'POST /api/runs',
+        });
+        return j.id;
+      } catch {
+        return null;
+      }
+    },
+    [addLog]
+  );
+
+  const handleOpenRuntimeRun = useCallback(
+    (runId: string) => {
+      setRuntimeRunId(runId);
+      setActiveModule('runtime');
+    },
+    []
+  );
+
   const breadcrumbLabel = (() => {
     switch (activeModule) {
       case 'home':
@@ -347,6 +398,8 @@ export function CortexShell() {
         return `Chat / ${state.chats.find((c) => c.id === activeChatId)?.title ?? 'Session'}`;
       case 'agents':
         return `Agents / ${state.agents.find((a) => a.id === selectedAgentId)?.name ?? 'Fleet'}`;
+      case 'runtime':
+        return 'Runtime Console';
       case 'knowledge':
         return `Knowledge / ${knowledgeTab.charAt(0).toUpperCase() + knowledgeTab.slice(1)}`;
       case 'projects':
@@ -425,6 +478,44 @@ export function CortexShell() {
               <div className="text-[11px] text-slate-500 truncate">{a.roleTag}</div>
             </button>
           ))}
+        </div>
+      );
+    }
+
+    if (activeModule === 'runtime') {
+      return (
+        <div className="space-y-3">
+          <div className="text-[11px] font-medium text-slate-400 pb-1">Runtime Console</div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Durable runs with plan approval, gated tool calls, delegation, judge, artifacts and undo.
+          </p>
+          <div className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] font-medium text-slate-400 pb-1">Server-side Agents</div>
+            {['researcher', 'note-keeper', 'planner'].map((id) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => handleNavigate('runtime', { runtimeAgentId: id })}
+                className={`w-full px-2.5 py-2 rounded-lg text-left text-xs transition-colors ${
+                  runtimeAgentId === id
+                    ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <div className="font-medium capitalize">{id.replace('-', ' ')}</div>
+              </button>
+            ))}
+          </div>
+          <div className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] font-medium text-slate-400 pb-1">Shortcuts</div>
+            <button
+              type="button"
+              onClick={() => handleOpenRuntimeRun(runtimeRunId ?? '')}
+              className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+            >
+              Focus current run
+            </button>
+          </div>
         </div>
       );
     }
@@ -774,6 +865,14 @@ export function CortexShell() {
                     onInspect={setInspectorTarget}
                   />
                 )}
+                {activeModule === 'runtime' && (
+                  <RuntimeModule
+                    key={runtimeRunId ?? 'no-run'}
+                    initialRunId={runtimeRunId}
+                    initialAgentId={runtimeAgentId}
+                    onAddLog={addLog}
+                  />
+                )}
                 {activeModule === 'knowledge' && (
                   <KnowledgeModule
                     state={state}
@@ -901,6 +1000,8 @@ export function CortexShell() {
         onToggleContext={() => setContextOpen((v) => !v)}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
         onToggleRunLog={() => setRunLogOpen((v) => !v)}
+        onStartRuntimeRun={handleStartRuntimeRun}
+        onOpenRuntimeRun={handleOpenRuntimeRun}
       />
     </div>
   );

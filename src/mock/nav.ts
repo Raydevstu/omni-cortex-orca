@@ -4,6 +4,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'home', label: 'Home', icon: 'home', section: 'primary' },
   { id: 'chat', label: 'Chat', icon: 'chat', section: 'primary' },
   { id: 'agents', label: 'Agents', icon: 'agents', section: 'primary' },
+  { id: 'runtime', label: 'Runtime', icon: 'runtime', section: 'primary' },
   { id: 'knowledge', label: 'Knowledge', icon: 'knowledge', section: 'primary' },
   { id: 'projects', label: 'Projects', icon: 'projects', section: 'primary' },
   { id: 'workflows', label: 'Workflows', icon: 'workflows', section: 'primary' },

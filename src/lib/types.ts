@@ -5,6 +5,7 @@ export type ModuleId =
   | 'knowledge'
   | 'projects'
   | 'workflows'
+  | 'runtime'
   | 'plugins'
   | 'settings';
 
@@ -15,6 +16,7 @@ export type NavIconName =
   | 'knowledge'
   | 'projects'
   | 'workflows'
+  | 'runtime'
   | 'plugins'
   | 'settings';
 
@@ -288,3 +290,101 @@ export type InspectorTarget =
   | { kind: 'node'; nodeId: string }
   | { kind: 'project'; projectId: string }
   | { kind: 'workflow'; workflowId: string };
+
+// ----- Runtime console (Pillar 1-2) client-side views of /api/runs -----
+
+export type RunStatus =
+  | 'planning'
+  | 'awaiting_plan'
+  | 'running'
+  | 'awaiting_tool'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface RunSummaryView {
+  id: string;
+  agentId: string;
+  parentRunId: string | null;
+  depth: number;
+  task: string;
+  status: RunStatus;
+  tokensUsed: number;
+  costUsd: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RunStepView {
+  id: string;
+  idx: number;
+  kind: 'model' | 'tool' | 'plan' | 'judge' | 'delegate' | 'compact' | string;
+  name: string | null;
+  decision: 'allow' | 'ask' | 'deny' | null;
+  tokens: number;
+  costUsd: number;
+  latencyMs: number;
+  inputJson: string;
+  outputJson: string;
+  createdAt: string;
+}
+
+export interface RunArtifactView {
+  id: string;
+  key: string;
+  version: number;
+  title: string;
+  kind: 'markdown' | 'code' | 'mermaid' | string;
+  content: string;
+  createdAt: string;
+}
+
+export interface RunCheckpointView {
+  id: string;
+  stepIdx: number;
+  tool: string;
+  targetId: string;
+  beforeJson: string;
+  restoredAt: string | null;
+  createdAt: string;
+}
+
+export interface RunPendingTool {
+  tool: string;
+  args: Record<string, unknown>;
+  stepIdx: number;
+}
+
+export interface RunDetailView {
+  id: string;
+  agentId: string;
+  parentRunId: string | null;
+  depth: number;
+  task: string;
+  status: RunStatus;
+  plan: string | null;
+  tokensUsed: number;
+  costUsd: number;
+  result: string | null;
+  error: string | null;
+  stateJson: string;
+  createdAt: string;
+  updatedAt: string;
+  steps: RunStepView[];
+  artifacts: RunArtifactView[];
+  checkpoints: RunCheckpointView[];
+}
+
+export interface RuntimeAgentOption {
+  id: string;
+  name: string;
+  systemPromptExcerpt: string;
+  tools: string[];
+  skills: string[];
+  permissions: { fs: string; network: boolean; shell: string };
+  delegation: { canSpawn: boolean; maxDepth: number; maxConcurrent: number; allowed: string[] };
+  memory: { read: string[]; write: string[] };
+  budget: { maxTokensPerRun: number; maxCostUsd: number; maxSteps: number | null };
+  requirePlanApproval: boolean;
+  acceptance: string | null;
+}

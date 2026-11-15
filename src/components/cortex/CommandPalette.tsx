@@ -4,12 +4,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bot,
   Brain,
+  Cpu,
   FolderKanban,
+  History,
   Home,
   MessageSquare,
   Moon,
   PanelLeft,
   PanelRight,
+  Play,
   Plus,
   Puzzle,
   Search,
@@ -27,6 +30,9 @@ import type {
   KnowledgeTab,
   ModuleId,
   NavIconName,
+  RunStatus,
+  RunSummaryView,
+  RuntimeAgentOption,
 } from '@/lib/types';
 
 interface CommandPaletteProps {
@@ -40,6 +46,8 @@ interface CommandPaletteProps {
       inspector?: InspectorTarget;
       chatId?: string;
       projectId?: string | null;
+      runId?: string;
+      runtimeAgentId?: string;
     }
   ) => void;
   onCreateChat: () => void;
@@ -47,6 +55,8 @@ interface CommandPaletteProps {
   onToggleContext: () => void;
   onToggleInspector: () => void;
   onToggleRunLog: () => void;
+  onStartRuntimeRun: (agentId: string) => Promise<string | null>;
+  onOpenRuntimeRun: (runId: string) => void;
 }
 
 interface PaletteItem {
@@ -61,6 +71,7 @@ interface PaletteItem {
 const GROUP_ORDER = [
   'Actions',
   'Workspaces',
+  'Runtime',
   'Projects',
   'Agents',
   'Chats',
@@ -73,6 +84,7 @@ const WORKSPACE_SUBTITLES: Record<ModuleId, string> = {
   home: 'Mission control, recent chats, tasks, knowledge growth',
   chat: 'Multi-provider AI Router conversations & threads',
   agents: 'Agent fleet definitions, prompts, budgets, permissions',
+  runtime: 'Durable runs: plan/tool approval, trace, artifacts, undo',
   knowledge: 'Second Brain vault, compiled LLM Wiki, knowledge graph & inbox',
   projects: 'Isolated project spaces, files, and deliverables',
   workflows: 'Automated triggers, pipelines, and scheduled runs',
@@ -84,6 +96,7 @@ const NAV_ICONS: Record<NavIconName, React.ReactNode> = {
   home: <Home className="w-4 h-4" />,
   chat: <MessageSquare className="w-4 h-4" />,
   agents: <Bot className="w-4 h-4" />,
+  runtime: <Cpu className="w-4 h-4" />,
   knowledge: <Brain className="w-4 h-4" />,
   projects: <FolderKanban className="w-4 h-4" />,
   workflows: <Zap className="w-4 h-4" />,
@@ -121,6 +134,8 @@ export function CommandPalette({
   onToggleContext,
   onToggleInspector,
   onToggleRunLog,
+  onStartRuntimeRun,
+  onOpenRuntimeRun,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -130,6 +145,22 @@ export function CommandPalette({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
   const scrollOnNextActiveRef = useRef(false);
+  const [runtimeAgents, setRuntimeAgents] = useState<RuntimeAgentOption[]>([]);
+  const [recentRuns, setRecentRuns] = useState<RunSummaryView[]>([]);
+
+  // Fetch server-side runtime agents + recent runs when the palette opens,
+  // so "Run agent X" and "Open run" entries work per the blueprint.
+  useEffect(() => {
+    if (!open) return;
+    fetch('/api/agents')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((j: { agents: RuntimeAgentOption[] }) => setRuntimeAgents(j.agents))
+      .catch(() => setRuntimeAgents([]));
+    fetch('/api/runs')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((j: { runs: RunSummaryView[] }) => setRecentRuns(j.runs))
+      .catch(() => setRecentRuns([]));
+  }, [open]);
 
   const handleClose = useCallback(() => {
     setQuery('');
@@ -249,6 +280,34 @@ export function CommandPalette({
       });
     }
 
+    // Runtime: "Run agent X" entries (POST /api/runs) and "Open run" entries
+    for (const a of runtimeAgents) {
+      items.push({
+        id: `run-agent-${a.id}`,
+        group: 'Runtime',
+        title: `Run agent: ${a.name}`,
+        subtitle: `POST /api/runs · tools: ${a.tools.join(', ')}`,
+        icon: <Play className="w-4 h-4 text-emerald-500" />,
+        action: () => {
+          handleClose();
+          void onStartRuntimeRun(a.id);
+        },
+      });
+    }
+    for (const r of recentRuns.slice(0, 5)) {
+      items.push({
+        id: `open-run-${r.id}`,
+        group: 'Runtime',
+        title: `Open run ${r.id.slice(0, 8)}`,
+        subtitle: `${r.agentId} · ${r.status} · ${r.task.slice(0, 60)}`,
+        icon: <History className="w-4 h-4 text-cyan-500" />,
+        action: () => {
+          onOpenRuntimeRun(r.id);
+          handleClose();
+        },
+      });
+    }
+
     for (const p of state.projects) {
       items.push({
         id: `proj-${p.id}`,
@@ -343,6 +402,10 @@ export function CommandPalette({
     onToggleRunLog,
     onToggleTheme,
     handleClose,
+    runtimeAgents,
+    recentRuns,
+    onStartRuntimeRun,
+    onOpenRuntimeRun,
   ]);
 
   const { groups, flatItems } = useMemo(() => {
