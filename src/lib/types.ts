@@ -298,6 +298,7 @@ export type RunStatus =
   | 'awaiting_plan'
   | 'running'
   | 'awaiting_tool'
+  | 'resolving_tool'
   | 'succeeded'
   | 'failed'
   | 'cancelled';

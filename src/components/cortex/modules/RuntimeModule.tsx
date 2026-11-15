@@ -33,12 +33,13 @@ interface RuntimeModuleProps {
   onAddLog: (entry: { source: 'Router' | 'Librarian' | 'Agent' | 'Workflow' | 'Privacy' | 'RAG'; level: 'info' | 'success' | 'warn' | 'error'; message: string; detail?: string }) => void;
 }
 
-const ACTIVE_STATUSES: RunStatus[] = ['planning', 'awaiting_plan', 'running', 'awaiting_tool'];
+const ACTIVE_STATUSES: RunStatus[] = ['planning', 'awaiting_plan', 'running', 'awaiting_tool', 'resolving_tool'];
 
 const STATUS_STYLES: Record<RunStatus, string> = {
   planning: 'bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300',
   awaiting_plan: 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300',
   running: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
+  resolving_tool: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
   awaiting_tool: 'bg-orange-100 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300',
   succeeded: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
   failed: 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300',
@@ -590,8 +591,9 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
                   </section>
                 )}
 
-                {/* Tool approval card */}
-                {detail.status === 'awaiting_tool' && pending && (
+                {/* Tool approval card — also shown (buttons disabled) while the
+                    approval is being resolved on the server (resolving_tool). */}
+                {(detail.status === 'awaiting_tool' || detail.status === 'resolving_tool') && pending && (
                   <section className="rounded-xl border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/30 p-4 space-y-3">
                     <div className="flex items-center gap-2 text-xs font-semibold text-orange-700 dark:text-orange-300">
                       <ShieldCheck className="w-4 h-4" />
@@ -608,7 +610,7 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
                       <button
                         type="button"
                         onClick={() => handleToolDecision(true)}
-                        disabled={busy === 'tool'}
+                        disabled={busy === 'tool' || detail.status === 'resolving_tool'}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50"
                       >
                         {busy === 'tool' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
@@ -617,7 +619,7 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
                       <button
                         type="button"
                         onClick={() => handleToolDecision(false)}
-                        disabled={busy === 'tool'}
+                        disabled={busy === 'tool' || detail.status === 'resolving_tool'}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
                       >
                         <XCircle className="w-3.5 h-3.5" />
