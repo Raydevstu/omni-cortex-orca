@@ -17,6 +17,10 @@
 //     The rewritten version uses a secret pattern the redactor provably
 //     detects, asserts the raw secret is absent from redactDeep's output,
 //     and asserts the input object was not mutated. Strict, not weaker.
+//  5. The MCP client tests (section 5b) use an async-aware tAsync wrapper
+//     (the sync t() is untouched) and spawn a LOCAL stdio MCP fixture
+//     server (scripts/fixtures/mcp-dup-server.ts) through the real client —
+//     local pipes only, no network, no DB writes.
 
 if (!process.env.DATABASE_URL || !process.env.DATABASE_URL.includes('verify-runtime')) {
   console.error('SAFETY: refusing to run — set DATABASE_URL to the scratch verify-runtime.db');
@@ -49,6 +53,7 @@ import { checkDelegation } from '@/lib/runtime/delegation';
 import { redactDeep, sanitizeEcho } from '@/lib/runtime/redact';
 import { redactSecretsInText } from '@/lib/privacy-redactor';
 import { decide, type GateAgent } from '@/lib/tools/gate';
+import { registry } from '@/lib/tools/registry';
 import type { ToolDef } from '@/lib/tools/registry';
 
 let pass = 0,
@@ -124,6 +129,61 @@ t('redactDeep strips the raw secret from its output', () => {
 t('redactDeep does not mutate its input', () => JSON.stringify(nested).includes(SECRET));
 t('sanitizeEcho strips markup and control chars', sanitizeEcho('a<b>\u0000c') === 'a&lt;b&gt; c');
 t('sanitizeEcho caps length', sanitizeEcho('x'.repeat(500)).length === 200);
+
+// mcp client (Patch.md section 5b): server-name validation + duplicate skip.
+// The client module parses CORTEX_MCP_SERVERS at load time, so it is imported
+// dynamically after the env is set. The invalid-name case throws before any
+// process spawn; the duplicate case spawns the local stdio fixture once.
+const tAsync = async (name: string, check: () => Promise<boolean>) => {
+  try {
+    if (await check()) {
+      pass++;
+      console.log(`PASS ${name}`);
+    } else {
+      fail++;
+      console.log(`FAIL ${name}`);
+    }
+  } catch (e) {
+    fail++;
+    console.log(`FAIL ${name} — threw: ${(e as Error).message}`);
+  }
+};
+
+process.env.CORTEX_MCP_SERVERS = JSON.stringify({
+  'G H': { command: 'bun', args: ['never-spawned'] },
+  dupsrv: { command: 'bun', args: ['scripts/fixtures/mcp-dup-server.ts'] },
+});
+const mcpClient = (await import('@/lib/mcp/client')) as unknown as {
+  connectMcp: (name: string) => Promise<{ close: () => Promise<void> }>;
+};
+
+await tAsync('mcp.connectMcp rejects an invalid server name before any spawn', async () => {
+  try {
+    await mcpClient.connectMcp('G H');
+    return false; // must have thrown
+  } catch (e) {
+    return (e as Error).message === "invalid MCP server name 'G H'";
+  }
+});
+
+await tAsync('mcp.connectMcp does not register a tool name that already exists', async () => {
+  const preRegistered: ToolDef = {
+    name: 'mcp.dupsrv.echo',
+    description: 'pre-registered by the test',
+    risk: 'network',
+    input: z.record(z.string(), z.any()),
+    run: async () => ({ pre: true }),
+  };
+  registry.register(preRegistered);
+  // registry.register throws on duplicates, so without the client's skip
+  // this connect would reject with `duplicate tool mcp.dupsrv.echo`.
+  const client = await mcpClient.connectMcp('dupsrv');
+  try {
+    return registry.get('mcp.dupsrv.echo') === preRegistered;
+  } finally {
+    await client.close(); // never leaves the fixture child behind
+  }
+});
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

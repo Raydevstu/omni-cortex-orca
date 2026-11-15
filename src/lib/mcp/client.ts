@@ -8,18 +8,21 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { z } from 'zod';
 import { registry } from '@/lib/tools/registry';
+import { MCP_SERVER_RE } from '@/lib/tools/gate';
 
 const SERVERS: Record<string, { command: string; args: string[] }> = JSON.parse(
   process.env.CORTEX_MCP_SERVERS ?? '{}'
 );
 
 export async function connectMcp(name: string) {
+  if (!MCP_SERVER_RE.test(name)) throw new Error(`invalid MCP server name '${name}'`);
   const cfg = SERVERS[name];
   if (!cfg) throw new Error(`MCP server '${name}' not configured`);
   const client = new Client({ name: 'cortex', version: '0.1.0' });
   await client.connect(new StdioClientTransport({ command: cfg.command, args: cfg.args }));
   const { tools } = await client.listTools();
   for (const t of tools) {
+    if (registry.get(`mcp.${name}.${t.name}`)) continue;
     registry.register({
       name: `mcp.${name}.${t.name}`,
       description: (t.description ?? '').slice(0, 300),
