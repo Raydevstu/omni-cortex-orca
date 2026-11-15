@@ -168,6 +168,15 @@ const AGENTS = [
     approved: true,
   },
   {
+    id: 'editor-write', name: 'Editor Write', systemPrompt: 'test agent', provider: 'fake', model: 'fake-1',
+    fallbackModels: [], tools: ['test.write'], skills: [], mcpServers: [],
+    permissions: { fs: 'read-only', network: false, shell: 'deny' },
+    delegation: { canSpawn: false, maxDepth: 0, maxConcurrent: 1, allowed: [] },
+    memory: { read: ['knowledge'], write: ['project'] },
+    budget: { maxTokensPerRun: 200_000, maxCostUsd: 1, maxSteps: 10 },
+    approved: true,
+  },
+  {
     id: 'judged', name: 'Judged', systemPrompt: 'test agent', provider: 'fake', model: 'fake-1',
     fallbackModels: [], tools: [], skills: [], mcpServers: [],
     permissions: { fs: 'read-only', network: false, shell: 'deny' },
@@ -1059,7 +1068,7 @@ test('I5 two concurrent resolveTool(approve): exactly one wins, tool runs once, 
   toolSpies.write = 0;
   script.reset();
   script.act = [finalJson('after approval')];
-  const runId = await makeAwaitingTool({ agentId: 'editor', tool: 'test.write', args: {} });
+  const runId = await makeAwaitingTool({ agentId: 'editor-write', tool: 'test.write', args: {} });
   const settled = await Promise.allSettled([resolveTool(runId, true), resolveTool(runId, true)]);
   const fulfilled = settled.filter((s) => s.status === 'fulfilled').length;
   const rejected = settled.filter((s): s is PromiseRejectedResult => s.status === 'rejected');
@@ -1072,6 +1081,21 @@ test('I5 two concurrent resolveTool(approve): exactly one wins, tool runs once, 
   assertEq(toolSpies.write, 1, 'the approved tool executed exactly once — no double execution');
   const cps = await db.checkpoint.findMany({ where: { runId } });
   assertEq(cps.length, 1, 'exactly one checkpoint — no double execution');
+});
+
+test('I5b resolveTool(approve) on a tool the agent is not granted: records deny, tool never runs', async () => {
+  toolSpies.write = 0;
+  script.reset();
+  script.act = [finalJson('after denial')];
+  const runId = await makeAwaitingTool({ agentId: 'editor', tool: 'test.write', args: {} });
+  await resolveTool(runId, true); // a human approved, but the gate must still deny
+  const run = await getRun(runId);
+  const step = run.steps.find((s) => s.idx === 0);
+  assertEq(step?.decision, 'deny', 'approval cannot grant a tool the agent never had');
+  const out = JSON.parse(step?.outputJson ?? '{}') as { error?: string };
+  assertEq(out.error, 'tool not granted to agent', 'exact deny reason');
+  assertEq(toolSpies.write, 0, 'the tool must never execute');
+  assertEq(run.status, 'succeeded', 'the run resumes after the recorded denial');
 });
 
 test('I6 resolveTool when the gate now denies: the step is recorded deny, not allow', async () => {
@@ -1216,9 +1240,9 @@ test('I13 heartbeat: ttl 300ms + heartbeat 100ms with a 700ms router keeps the l
   };
   if (!rt.lockConfig) throw new Error('old runtime does not export lockConfig — no lock heartbeat exists');
   const orig = { ...rt.lockConfig };
-  rt.lockConfig.ttlMs = 300;
-  rt.lockConfig.heartbeatMs = 100;
   try {
+    rt.lockConfig.ttlMs = 300;
+    rt.lockConfig.heartbeatMs = 100;
     script.reset();
     script.delayMs = 700;
     script.act = [TOOLCALL_SEARCH, finalJson('heartbeat kept the lock alive')];
@@ -1265,6 +1289,28 @@ test('I14 a tool result containing a secret: outputJson and the next prompt carr
   const joined = secondAct!.messages.map((m) => m.content).join('\n');
   assert(!joined.includes(SECRET), 'the next prompt must NOT contain the raw secret');
   assert(joined.includes('[REDACTED_API_KEY]'), 'the next prompt carries the redacted text');
+});
+
+test('I14b after resolve/resume the rebuilt history also carries no raw secret', async () => {
+  const SECRET = 'sk-test-FAKE-000000000000';
+  script.reset();
+  const noteId = await seedNote('I14b-NOTE');
+  script.act = [
+    `{"action":"tool","tool":"brain.update","args":{"id":"${noteId}","body":"token ${SECRET} end"}}`,
+    finalJson('done after resume'),
+  ];
+  const runId = await startRun({ agentId: 'pauser', task: 'secret resume test' });
+  await advance(runId); // write needs approval -> awaiting_tool
+  let run = await getRun(runId);
+  assertEq(run.status, 'awaiting_tool', 'run pauses for human approval');
+  await resolveTool(runId, true); // resume: drive() rebuilds the prompt from stored rows
+  run = await getRun(runId);
+  assertEq(run.status, 'succeeded', 'run completes after approval');
+  const resumedAct = actCalls()[1];
+  assert(!!resumedAct, 'post-resume act call captured');
+  const joined = resumedAct!.messages.map((m) => m.content).join('\n');
+  assert(!joined.includes(SECRET), 'the post-resume prompt must NOT contain the raw secret');
+  assert(joined.includes('[REDACTED_API_KEY]'), 'the post-resume prompt carries the redacted assistant turn');
 });
 
 test('I15 unknown tool name containing </untrusted_tool_result>: echoed prompt escapes the brackets', async () => {
