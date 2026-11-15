@@ -11,6 +11,9 @@ import { port } from '@/mcp/port';
 import { connectConfiguredMcpServers } from '@/lib/mcp/client';
 import { db, getSetting, upsertSetting } from '@/lib/db';
 import { randomUUID } from 'node:crypto';
+import { sweepStuckRuns } from './runtime';
+
+void sweepStuckRuns().catch(() => {});
 
 let booted: Promise<void> | null = null;
 
