@@ -1,26 +1,14 @@
-// Blueprint step 5: the runtime (hardened).
-// - Durability: model messages are rebuilt from RunStep rows. A restart or
-//   resume loses nothing.
-// - Pause and resume: `awaiting_plan` and `awaiting_tool` are the pause
-//   states. Calling `advance` again resumes.
-// - Child budget: a child gets at most half of the remaining budget, and the
-//   parent sees only its summary, never the child's transcript.
-// - Concurrency: a real run lock. `advance` claims the run atomically
-//   (lockedUntil + lockToken via updateMany) and releases it in a finally,
-//   matched on the token so an expired holder can never release a newer
-//   holder's lock.
-// - Budgets: step, token and cost limits are enforced in the loop.
-// - Cancellation: status is re-read from the DB at the top of EVERY loop
-//   iteration; a cancel that lands mid-run stops the run promptly.
-// - Untrusted data: every tool / delegation / reviewer result is wrapped in an
-//   escaped <untrusted_*> envelope before it enters a prompt.
+// Blueprint step 5: the runtime (hardened, pass 3).
+// Durable via RunStep rows; pause states: awaiting_plan, awaiting_tool.
+// 'resolving_tool' is a transient claim state used while a human-approved
+// tool call executes (makes approval atomic).
 
 import { randomUUID } from 'node:crypto';
 import { db } from '@/lib/db';
 import { router } from '@/lib/providers';
 import type { Msg } from '@/lib/providers/router';
 import { registry } from '@/lib/tools/registry';
-import { decide, audit } from '@/lib/tools/gate';
+import { decide, audit, type Decision } from '@/lib/tools/gate';
 import { compileInstructions } from '@/lib/instructions/compile';
 import { skillCatalog } from '@/lib/skills/skills';
 import { compact } from './compact';
@@ -28,11 +16,17 @@ import { ModelAction, type RunnableAgent } from './types';
 import { loadRunnableAgent } from '@/lib/agents/load';
 import { extractJson } from '@/lib/llm';
 import { redactSecretsInText } from '@/lib/privacy-redactor';
+import { checkDelegation, GLOBAL_MAX_DEPTH } from './delegation';
+import { redactDeep, sanitizeEcho } from './redact';
 
 const HARD_MAX_STEPS = 40;
-const GLOBAL_MAX_DEPTH = 3;
 const MAX_JUDGE_ROUNDS = 2;
-const LOCK_TTL_MS = 10 * 60_000;
+
+/** Mutable only so tests can use short timings. */
+export const lockConfig = { ttlMs: 10 * 60_000, heartbeatMs: 60_000 };
+
+const ACTIVE_CHILD_STATUSES = ['running', 'planning', 'awaiting_tool', 'awaiting_plan', 'resolving_tool'];
+const CANCELLABLE_STATUSES = ['planning', 'running', 'awaiting_plan', 'awaiting_tool', 'resolving_tool'];
 
 type State = {
   projectId?: string | null;
@@ -55,20 +49,10 @@ const parseOrRaw = (json: string): unknown => {
   }
 };
 
-/**
- * Wrap external output as untrusted data before it enters a prompt.
- * The payload is angle-bracket-escaped so nothing inside it can close the
- * envelope or inject markup, and the envelope states it is data, not
- * instructions. Used for tool results, delegation summaries and judge
- * feedback — live and when rebuilding transcripts from RunStep rows.
- */
-export function wrapUntrusted(
-  kind: 'tool_result' | 'reviewer_feedback',
-  name: string,
-  data: unknown
-): string {
+/** Wrap external output as untrusted data. Redacted, escaped, bounded. */
+export function wrapUntrusted(kind: 'tool_result' | 'reviewer_feedback', name: string, data: unknown): string {
   const safeName = String(name).replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64) || 'unknown';
-  const payload = JSON.stringify(data ?? null)
+  const payload = JSON.stringify(redactDeep(data ?? null))
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .slice(0, 6000);
@@ -96,13 +80,18 @@ async function addStep(
       kind: d.kind,
       name: d.name,
       decision: d.decision,
-      inputJson: JSON.stringify(d.input ?? null),
-      outputJson: JSON.stringify(d.output ?? null),
+      inputJson: JSON.stringify(redactDeep(d.input ?? null)),
+      outputJson: JSON.stringify(redactDeep(d.output ?? null)),
       tokens: d.tokens ?? 0,
       costUsd: d.costUsd ?? 0,
       latencyMs: d.latencyMs ?? 0,
     },
   });
+}
+
+async function stillRunning(runId: string): Promise<boolean> {
+  const r = await db.agentRun.findUnique({ where: { id: runId }, select: { status: true } });
+  return r?.status === 'running';
 }
 
 /** Start a run. Only agentId + task cross the API boundary. */
@@ -115,10 +104,21 @@ export async function startRun(input: {
   budgetOverride?: Partial<RunnableAgent['budget']>;
 }) {
   const agent = await loadRunnableAgent(input.agentId);
-  const depth = input.depth ?? 0;
-  if (depth > Math.min(agent.delegation.maxDepth + (input.parentRunId ? 1 : 0), GLOBAL_MAX_DEPTH + 1))
-    throw new Error('depth limit');
-  const budget = { ...agent.budget, ...input.budgetOverride };
+  // Depth policy lives in checkDelegation. Here we only enforce the global cap.
+  const depth = input.parentRunId ? (input.depth ?? 1) : 0;
+  if (depth > GLOBAL_MAX_DEPTH) throw new Error('depth limit');
+
+  // A budget override can only LOWER the agent's own limits, never raise them.
+  const ov = input.budgetOverride ?? {};
+  const budget = {
+    ...agent.budget,
+    maxTokensPerRun:
+      ov.maxTokensPerRun !== undefined
+        ? Math.min(agent.budget.maxTokensPerRun, ov.maxTokensPerRun)
+        : agent.budget.maxTokensPerRun,
+    maxCostUsd:
+      ov.maxCostUsd !== undefined ? Math.min(agent.budget.maxCostUsd, ov.maxCostUsd) : agent.budget.maxCostUsd,
+  };
   const task = redactSecretsInText(input.task).text.slice(0, 8000);
   const run = await db.agentRun.create({
     data: {
@@ -135,11 +135,9 @@ export async function startRun(input: {
 }
 
 /**
- * Drive a run until it finishes or needs a human. Safe to call again to
- * resume. Concurrency-safe: the run is claimed atomically with a durable
- * lock (lockedUntil + lockToken); the claim only succeeds when the run is
- * active and the lock is free or expired. The lock is always released in a
- * finally, and only if this worker still holds it.
+ * Drive a run until it finishes or needs a human. Safe to call again.
+ * Claims the run with a durable lock, extends it with a heartbeat while
+ * driving, and releases it in finally (token-matched).
  */
 export async function advance(runId: string): Promise<void> {
   const lockToken = randomUUID();
@@ -150,25 +148,33 @@ export async function advance(runId: string): Promise<void> {
       status: { in: ['planning', 'running'] },
       OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }],
     },
-    data: { lockedUntil: new Date(now.getTime() + LOCK_TTL_MS), lockToken },
+    data: { lockedUntil: new Date(now.getTime() + lockConfig.ttlMs), lockToken },
   });
-  if (claimed.count === 0) return; // someone else holds the lock, or the run is not claimable
+  if (claimed.count === 0) return;
+
+  const heartbeat = setInterval(() => {
+    db.agentRun
+      .updateMany({
+        where: { id: runId, lockToken },
+        data: { lockedUntil: new Date(Date.now() + lockConfig.ttlMs) },
+      })
+      .catch(() => {});
+  }, lockConfig.heartbeatMs);
+  heartbeat.unref?.();
 
   try {
     await drive(runId);
   } catch (e) {
-    // a crashed driver must fail the run instead of leaving it silently stuck
     try {
       await db.agentRun.updateMany({
         where: { id: runId, status: { in: ['planning', 'running'] } },
         data: { status: 'failed', error: `driver crashed: ${(e as Error).message}`.slice(0, 300) },
       });
     } catch {
-      /* best effort — the finally below still releases the lock */
+      /* best effort */
     }
   } finally {
-    // release only if we still hold the lock (token match), so a worker whose
-    // lock expired long ago cannot clear a newer holder's lock
+    clearInterval(heartbeat);
     await db.agentRun
       .updateMany({ where: { id: runId, lockToken }, data: { lockedUntil: null, lockToken: null } })
       .catch(() => {});
@@ -196,7 +202,6 @@ async function drive(runId: string): Promise<void> {
   });
 
   const fail = async (error: string) => {
-    // never overwrite a terminal state (a cancelled run stays cancelled)
     await db.agentRun.updateMany({
       where: { id: runId, status: { in: ['planning', 'running'] } },
       data: { status: 'failed', error: error.slice(0, 300) },
@@ -221,15 +226,17 @@ async function drive(runId: string): Promise<void> {
       tokens: r.tokensIn + r.tokensOut,
       costUsd: r.costUsd,
     });
-    await db.agentRun.update({
-      where: { id: runId },
+    // guarded: a run cancelled during the model call must stay cancelled
+    const planned = await db.agentRun.updateMany({
+      where: { id: runId, status: 'planning' },
       data: {
-        plan: r.text,
+        plan: redactSecretsInText(r.text).text,
         status: 'awaiting_plan',
         tokensUsed: { increment: r.tokensIn + r.tokensOut },
         costUsd: { increment: r.costUsd },
       },
     });
+    if (planned.count === 0) return;
     await recordLifecycle(runId, agent.id, 'run.plan_ready', {});
     return;
   }
@@ -281,15 +288,12 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
   const maxSteps = Math.min(budget.maxSteps ?? 25, HARD_MAX_STEPS);
 
   while (true) {
-    // HARDENING (cancel): re-read the run status on EVERY iteration. A cancel
-    // that landed while we were awaiting the model or a tool stops the run
-    // here; we never keep working a run the operator cancelled.
     const cur = await db.agentRun.findUnique({
       where: { id: runId },
       select: { status: true, stateJson: true },
     });
-    if (!cur) return; // run deleted underneath us
-    if (cur.status !== 'running') return; // cancelled, failed or paused externally
+    if (!cur) return;
+    if (cur.status !== 'running') return;
     const st = getState(cur);
 
     if (idx >= maxSteps) return void (await fail('step limit'));
@@ -329,7 +333,6 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
     await db.agentRun.update({ where: { id: runId }, data: { tokensUsed: tokens, costUsd: cost } });
     messages.push({ role: 'assistant', content: r.text });
 
-    // structured output: tolerant extraction, strict validation, one repair retry
     let act: ModelAction | null = null;
     for (let attempt = 0; attempt < 2 && !act; attempt++) {
       try {
@@ -339,7 +342,7 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
         if (attempt === 1) break;
         messages.push({
           role: 'user',
-          content: `Invalid format: ${(e as Error).message}. Reply again with exactly one valid JSON action object. "args" must be an OBJECT of named keys (e.g. {"query":"..."}), never an array.`,
+          content: `Invalid format: ${sanitizeEcho((e as Error).message)}. Reply again with exactly one valid JSON action object. "args" must be an OBJECT of named keys (e.g. {"query":"..."}), never an array.`,
         });
         r = await router.chat(route('act'), messages, { json: true });
         tokens += r.tokensIn + r.tokensOut;
@@ -357,9 +360,8 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
     }
     if (!act) return void (await fail('model produced invalid action twice'));
 
+    // ---------------- FINAL
     if (act.action === 'final') {
-      // judge (max 2 rounds). An unparseable verdict is a FAILED round that
-      // consumes budget and is flagged in the step — never a silent pass.
       const rounds = st.judgeRounds ?? 0;
       const cleanResult = redactSecretsInText(act.result).text;
       if (agent.acceptance && rounds < MAX_JUDGE_ROUNDS) {
@@ -396,8 +398,8 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
           costUsd: jr.costUsd,
         });
         if (!verdict.pass) {
-          await db.agentRun.update({
-            where: { id: runId },
+          await db.agentRun.updateMany({
+            where: { id: runId, status: 'running' },
             data: { stateJson: JSON.stringify({ ...st, judgeRounds: rounds + 1, projectId }) },
           });
           messages.push({
@@ -406,72 +408,96 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
           });
           continue;
         }
+      } else if (agent.acceptance) {
+        // judge rounds exhausted: accept, but flag it so nobody reads it as verified
+        await addStep(runId, idx++, {
+          kind: 'judge',
+          name: 'judge_unverified',
+          input: null,
+          output: { judge_unverified: true, reason: 'max judge rounds reached; result accepted without verification' },
+        });
       }
-      await db.agentRun.update({
-        where: { id: runId },
+      // guarded: a cancelled run must not flip to succeeded
+      const done = await db.agentRun.updateMany({
+        where: { id: runId, status: 'running' },
         data: { status: 'succeeded', result: cleanResult, tokensUsed: tokens, costUsd: cost },
       });
+      if (done.count === 0) return;
       await recordLifecycle(runId, agent.id, 'run.succeeded', { tokens, costUsd: cost });
       return;
     }
 
+    // ---------------- DELEGATE
     if (act.action === 'delegate') {
-      if (!agent.delegation.canSpawn) {
-        messages.push({ role: 'user', content: 'Denied: spawning disabled.' });
-        await addStep(runId, idx++, {
-          kind: 'delegate',
-          name: act.agentId,
-          input: act,
-          output: { error: 'spawning disabled' },
-          decision: 'deny',
-        });
-        continue;
-      }
-      if (!agent.delegation.allowed.includes(act.agentId)) {
-        messages.push({ role: 'user', content: 'Denied: agent not in allowed list.' });
-        await addStep(runId, idx++, {
-          kind: 'delegate',
-          name: act.agentId,
-          input: act,
-          output: { error: 'not allowed' },
-          decision: 'deny',
-        });
-        continue;
-      }
-      const active = await db.agentRun.count({
-        where: { parentRunId: runId, status: { in: ['running', 'planning', 'awaiting_tool', 'awaiting_plan'] } },
+      const activeChildren = await db.agentRun.count({
+        where: { parentRunId: runId, status: { in: ACTIVE_CHILD_STATUSES } },
       });
-      if (active >= agent.delegation.maxConcurrent || run.depth + 1 > agent.delegation.maxDepth) {
+      const chk = checkDelegation({
+        canSpawn: agent.delegation.canSpawn,
+        allowed: agent.delegation.allowed,
+        targetAgentId: act.agentId,
+        parentDepth: run.depth,
+        maxDepth: agent.delegation.maxDepth,
+        maxConcurrent: agent.delegation.maxConcurrent,
+        activeChildren,
+        remainingTokens: budget.maxTokensPerRun - tokens,
+        remainingCostUsd: budget.maxCostUsd - cost,
+      });
+      const gd: Decision = chk.ok
+        ? { decision: 'allow', reason: 'delegation permitted' }
+        : { decision: 'deny', reason: chk.reason };
+      await audit(runId, agent.id, 'agent.delegate', gd, { agentId: act.agentId, task: act.task });
+      if (!chk.ok) {
         await addStep(runId, idx++, {
           kind: 'delegate',
           name: act.agentId,
           input: act,
-          output: { error: 'limit' },
+          output: { error: chk.reason },
           decision: 'deny',
         });
-        messages.push({ role: 'user', content: 'Denied: delegation limit.' });
+        messages.push({ role: 'user', content: `Denied: ${chk.reason}.` });
         continue;
       }
-      // child gets at most half of the remaining budget
-      const childBudget = {
-        maxTokensPerRun: Math.max(1000, Math.floor((budget.maxTokensPerRun - tokens) / 2)),
-        maxCostUsd: Math.max(0, (budget.maxCostUsd - cost) / 2),
-      };
+      // children cannot ask a human, so refuse agents that need plan approval
+      const childAgent = await loadRunnableAgent(act.agentId).catch(() => null);
+      if (!childAgent || childAgent.requirePlanApproval) {
+        await addStep(runId, idx++, {
+          kind: 'delegate',
+          name: act.agentId,
+          input: act,
+          output: { error: 'child agent unavailable or requires plan approval' },
+          decision: 'deny',
+        });
+        messages.push({ role: 'user', content: 'Denied: child agent unavailable or requires plan approval.' });
+        continue;
+      }
+      if (!(await stillRunning(runId))) return;
+
       const childId = await startRun({
         agentId: act.agentId,
         task: act.task,
         projectId,
         parentRunId: runId,
-        depth: run.depth + 1,
-        budgetOverride: childBudget,
+        depth: chk.childDepth,
+        budgetOverride: chk.childBudget,
       });
       await advance(childId);
-      const child = await db.agentRun.findUniqueOrThrow({ where: { id: childId } });
+      let child = await db.agentRun.findUniqueOrThrow({ where: { id: childId } });
+      // a child that paused for a human would be orphaned and count against
+      // maxConcurrent forever, so cancel it and tell the parent
+      let strandedNote: string | null = null;
+      if (['awaiting_plan', 'awaiting_tool', 'resolving_tool'].includes(child.status)) {
+        await cancelRun(childId);
+        child = await db.agentRun.findUniqueOrThrow({ where: { id: childId } });
+        strandedNote = 'child needed human approval and was cancelled';
+      }
       tokens += child.tokensUsed;
       cost += child.costUsd;
-      // parent sees only the summary, never the child's transcript — and even
-      // that summary is untrusted data inside the envelope
-      const summary = { status: child.status, result: child.result?.slice(0, 4000) ?? null, error: child.error };
+      const summary = {
+        status: child.status,
+        result: child.result?.slice(0, 4000) ?? null,
+        error: strandedNote ?? child.error,
+      };
       await addStep(runId, idx++, {
         kind: 'delegate',
         name: act.agentId,
@@ -485,10 +511,10 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
       continue;
     }
 
-    // ---- TOOL call
+    // ---------------- TOOL
     const tool = registry.get(act.tool);
     if (!tool) {
-      messages.push({ role: 'user', content: `Unknown tool ${act.tool}.` });
+      messages.push({ role: 'user', content: `Unknown tool ${sanitizeEcho(act.tool, 80)}.` });
       await addStep(runId, idx++, {
         kind: 'tool',
         name: act.tool,
@@ -512,7 +538,7 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
     const parsed = tool.input.safeParse(act.args);
     if (!parsed.success) {
       const e = parsed.error.issues.map((i) => i.message).join('; ');
-      messages.push({ role: 'user', content: `Bad args: ${e}` });
+      messages.push({ role: 'user', content: `Bad args: ${sanitizeEcho(e)}` });
       await addStep(runId, idx++, { kind: 'tool', name: tool.name, input: act.args, output: { error: e } });
       continue;
     }
@@ -531,7 +557,6 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
       continue;
     }
     if (d.decision === 'ask') {
-      // pause: durable state, human decides
       await addStep(runId, idx, {
         kind: 'tool',
         name: tool.name,
@@ -539,16 +564,22 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
         output: { pending: true },
         decision: 'ask',
       });
-      await db.agentRun.update({
-        where: { id: runId },
+      // guarded: never move a cancelled run into awaiting_tool.
+      // The REAL args are kept in stateJson (needed to execute); the step row is redacted.
+      const paused = await db.agentRun.updateMany({
+        where: { id: runId, status: 'running' },
         data: {
           status: 'awaiting_tool',
           stateJson: JSON.stringify({ ...st, projectId, pending: { tool: tool.name, args: parsed.data, stepIdx: idx } }),
         },
       });
+      if (paused.count === 0) return;
       await recordLifecycle(runId, agent.id, 'run.awaiting_tool', { tool: tool.name });
       return;
     }
+
+    // last look before side effects: a cancel during the model call must stop the tool
+    if (!(await stillRunning(runId))) return;
     const out = await executeTool(tool.name, parsed.data as Record<string, unknown>, ctx, idx);
     await addStep(runId, idx++, {
       kind: 'tool',
@@ -583,68 +614,73 @@ async function executeTool(
   }
 }
 
-/** Human approves/rejects the plan. */
+/** Human approves/rejects the plan. Atomic: only one caller can win. */
 export async function resolvePlan(runId: string, approve: boolean, editedPlan?: string) {
   const run = await db.agentRun.findUniqueOrThrow({ where: { id: runId } });
-  if (run.status !== 'awaiting_plan') throw new Error('not awaiting plan');
+  const nextPlan = redactSecretsInText(editedPlan ?? run.plan ?? '').text.slice(0, 8000);
+  const claim = await db.agentRun.updateMany({
+    where: { id: runId, status: 'awaiting_plan' },
+    data: approve ? { status: 'running', plan: nextPlan } : { status: 'cancelled' },
+  });
+  if (claim.count !== 1) throw new Error('not awaiting plan');
   if (!approve) {
-    await db.agentRun.update({ where: { id: runId }, data: { status: 'cancelled' } });
     await recordLifecycle(runId, run.agentId, 'run.plan_rejected', {});
     return;
   }
-  await db.agentRun.update({
-    where: { id: runId },
-    data: { status: 'running', plan: (editedPlan ?? run.plan ?? '').slice(0, 8000) },
-  });
   await recordLifecycle(runId, run.agentId, 'run.plan_approved', {});
   await advance(runId);
 }
 
 /**
- * Human approves/rejects a pending tool call. Fails closed: the agent
- * definition must load, the tool must still be registered, and the stored
- * args must pass the tool's schema again before anything executes — anything
- * else is denied (or fails the run when it can no longer proceed).
+ * Human approves/rejects a pending tool call.
+ * Atomic claim first (awaiting_tool -> resolving_tool, count must be 1), so two
+ * concurrent approvals cannot execute a write twice. Fails closed.
  */
 export async function resolveTool(runId: string, approve: boolean) {
+  const claim = await db.agentRun.updateMany({
+    where: { id: runId, status: 'awaiting_tool' },
+    data: { status: 'resolving_tool' },
+  });
+  if (claim.count !== 1) throw new Error('not awaiting tool');
+
   const run = await db.agentRun.findUniqueOrThrow({ where: { id: runId } });
-  if (run.status !== 'awaiting_tool') throw new Error('not awaiting tool');
   const st = getState(run);
   const p = st.pending;
-  if (!p) throw new Error('no pending call');
 
-  const finishStep = async (output: unknown, decision: string) => {
+  const failClaimed = async (error: string, agentId: string) => {
+    await db.agentRun.updateMany({
+      where: { id: runId, status: 'resolving_tool' },
+      data: { status: 'failed', error, stateJson: JSON.stringify({ ...st, pending: undefined }) },
+    });
+    await recordLifecycle(runId, agentId, 'run.failed', { error });
+  };
+
+  if (!p) {
+    await failClaimed('no pending call', run.agentId);
+    throw new Error('no pending call');
+  }
+
+  const finishStep = async (output: unknown, decision: 'allow' | 'deny') => {
     await db.runStep.update({
       where: { runId_idx: { runId, idx: p.stepIdx } },
-      data: { outputJson: JSON.stringify(output), decision },
+      data: { outputJson: JSON.stringify(redactDeep(output)), decision },
     });
   };
   const resumeRun = async () => {
-    await db.agentRun.update({
-      where: { id: runId },
+    const resumed = await db.agentRun.updateMany({
+      where: { id: runId, status: 'resolving_tool' },
       data: { status: 'running', stateJson: JSON.stringify({ ...st, pending: undefined }) },
     });
-    await advance(runId);
+    if (resumed.count === 1) await advance(runId); // 0 means it was cancelled meanwhile
   };
 
-  // null-check the agent: without the definition we cannot verify any
-  // permission, so the run cannot continue — fail it, closed.
   const agent = await loadRunnableAgent(run.agentId).catch(() => null);
   if (!agent) {
     await finishStep({ error: 'agent definition missing' }, 'deny');
-    await db.agentRun.update({
-      where: { id: runId },
-      data: {
-        status: 'failed',
-        error: 'agent definition missing',
-        stateJson: JSON.stringify({ ...st, pending: undefined }),
-      },
-    });
-    await recordLifecycle(runId, run.agentId, 'run.failed', { error: 'agent definition missing' });
+    await failClaimed('agent definition missing', run.agentId);
     return;
   }
 
-  // plain rejection needs nothing else — deny the step and resume
   if (!approve) {
     await finishStep({ error: 'rejected by user' }, 'deny');
     await recordLifecycle(runId, agent.id, 'run.tool_rejected', { tool: p.tool });
@@ -652,8 +688,6 @@ export async function resolveTool(runId: string, approve: boolean) {
     return;
   }
 
-  // null-check the tool: it may have been unregistered while the run paused
-  // (e.g. an MCP server that did not reconnect). Deny and let the model adapt.
   const tool = registry.get(p.tool);
   if (!tool) {
     await finishStep({ error: `tool '${p.tool}' is no longer registered` }, 'deny');
@@ -662,8 +696,6 @@ export async function resolveTool(runId: string, approve: boolean) {
     return;
   }
 
-  // re-validate the stored args against the tool's schema — never trust that
-  // a value that validated before the pause still validates now
   const parsed = tool.input.safeParse(p.args);
   if (!parsed.success) {
     const e = parsed.error.issues.map((i) => i.message).join('; ');
@@ -674,19 +706,23 @@ export async function resolveTool(runId: string, approve: boolean) {
   }
 
   const ctx = { runId, agentId: agent.id, projectId: st.projectId ?? null };
-  // gate is re-checked server-side even after human approval
-  const d = decide(agent, tool, { preApproved: true });
+  const d = decide(agent, tool, { preApproved: true }); // gate re-checked after human approval
   await audit(runId, agent.id, tool.name, d, parsed.data);
   const output =
-    d.decision === 'allow' ? await executeTool(tool.name, parsed.data as Record<string, unknown>, ctx, p.stepIdx) : { error: d.reason };
-  await finishStep(output, 'allow');
-  await recordLifecycle(runId, agent.id, 'run.tool_approved', { tool: p.tool });
+    d.decision === 'allow'
+      ? await executeTool(tool.name, parsed.data as Record<string, unknown>, ctx, p.stepIdx)
+      : { error: d.reason };
+  const finalDecision = d.decision === 'allow' ? 'allow' : 'deny';
+  await finishStep(output, finalDecision);
+  await recordLifecycle(runId, agent.id, finalDecision === 'allow' ? 'run.tool_approved' : 'run.tool_denied', {
+    tool: p.tool,
+  });
   await resumeRun();
 }
 
 export async function cancelRun(runId: string) {
   const res = await db.agentRun.updateMany({
-    where: { id: runId, status: { in: ['planning', 'running', 'awaiting_plan', 'awaiting_tool'] } },
+    where: { id: runId, status: { in: CANCELLABLE_STATUSES } },
     data: { status: 'cancelled' },
   });
   if (res.count > 0) {
@@ -695,13 +731,16 @@ export async function cancelRun(runId: string) {
   }
 }
 
-/** Lifecycle trace into the existing Brain OS audit trail (A1 seam reuse). */
-async function recordLifecycle(
-  runId: string,
-  agentId: string,
-  eventType: string,
-  details: Record<string, unknown>
-) {
+/** Call at server start. Fails runs stuck in 'resolving_tool' after a crash. */
+export async function sweepStuckRuns(olderThanMs = lockConfig.ttlMs): Promise<number> {
+  const r = await db.agentRun.updateMany({
+    where: { status: 'resolving_tool', updatedAt: { lt: new Date(Date.now() - olderThanMs) } },
+    data: { status: 'failed', error: 'interrupted while resolving a tool call' },
+  });
+  return r.count;
+}
+
+async function recordLifecycle(runId: string, agentId: string, eventType: string, details: Record<string, unknown>) {
   try {
     const { recordAuditEvent } = await import('@/lib/db');
     await recordAuditEvent({
