@@ -331,7 +331,7 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
       latencyMs: Date.now() - t0,
     });
     await db.agentRun.update({ where: { id: runId }, data: { tokensUsed: tokens, costUsd: cost } });
-    messages.push({ role: 'assistant', content: r.text });
+    messages.push({ role: 'assistant', content: redactSecretsInText(r.text).text });
 
     let act: ModelAction | null = null;
     for (let attempt = 0; attempt < 2 && !act; attempt++) {
@@ -355,7 +355,7 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
           tokens: r.tokensIn + r.tokensOut,
           costUsd: r.costUsd,
         });
-        messages.push({ role: 'assistant', content: r.text });
+        messages.push({ role: 'assistant', content: redactSecretsInText(r.text).text });
       }
     }
     if (!act) return void (await fail('model produced invalid action twice'));
