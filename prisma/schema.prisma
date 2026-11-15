@@ -77,7 +77,7 @@ model AgentRun {
   parentRunId String?
   depth       Int      @default(0)
   task        String
-  status      String // planning|awaiting_plan|running|awaiting_tool|succeeded|failed|cancelled
+  status      String // planning|awaiting_plan|running|awaiting_tool|resolving_tool|succeeded|failed|cancelled
   plan        String?
   budgetJson  String
   stateJson   String   @default("{}") // projectId, pendingToolCall, judgeRounds
