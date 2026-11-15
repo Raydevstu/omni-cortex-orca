@@ -99,6 +99,7 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
   const [formAgentId, setFormAgentId] = useState<string>(initialAgentId ?? '');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [locked, setLocked] = useState(false);
   const [undoInfo, setUndoInfo] = useState<string | null>(null);
   const [artifactVersion, setArtifactVersion] = useState<Record<string, number>>({});
   const bootstrapped = useRef(false);
@@ -106,10 +107,18 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
   // ---- Load agent catalog
   useEffect(() => {
     fetch('/api/agents')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then((j: { agents: RuntimeAgentOption[] }) => {
-        setAgents(j.agents);
-        setFormAgentId((cur) => cur || j.agents[0]?.id || '');
+      .then((r) => {
+        if (r.status === 401) {
+          setLocked(true); // runtime API fails closed without an owner session
+          return null;
+        }
+        return r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`));
+      })
+      .then((j: { agents: RuntimeAgentOption[] } | null) => {
+        if (j) {
+          setAgents(j.agents);
+          setFormAgentId((cur) => cur || j.agents[0]?.id || '');
+        }
       })
       .catch((e) => setError(`Agents: ${(e as Error).message}`));
   }, []);
@@ -117,8 +126,16 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
   // ---- Load run list
   const refreshRuns = useCallback(() => {
     fetch('/api/runs')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then((j: { runs: RunSummaryView[] }) => setRuns(j.runs))
+      .then((r) => {
+        if (r.status === 401) {
+          setLocked(true);
+          return null;
+        }
+        return r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`));
+      })
+      .then((j: { runs: RunSummaryView[] } | null) => {
+        if (j) setRuns(j.runs);
+      })
       .catch(() => {
         /* transient */
       });
@@ -140,6 +157,10 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
   const fetchDetail = useCallback(async (runId: string) => {
     try {
       const r = await fetch(`/api/runs/${runId}`);
+      if (r.status === 401) {
+        setLocked(true);
+        return;
+      }
       if (!r.ok) return;
       const j = (await r.json()) as RunDetailView;
       setDetail(j);
@@ -151,7 +172,7 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
   useEffect(() => {
     setUndoInfo(null);
     setPlanEdit('');
-    if (!selectedRunId) {
+    if (!selectedRunId || locked) {
       setDetail(null);
       return;
     }
@@ -160,7 +181,7 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
       fetchDetail(selectedRunId);
     }, 1500);
     return () => window.clearInterval(id);
-  }, [selectedRunId, fetchDetail]);
+  }, [selectedRunId, fetchDetail, locked]);
 
   // Pause polling once terminal + refresh the list right away
   useEffect(() => {
@@ -172,9 +193,10 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
 
   // ---- Poll the run list a bit faster while anything is active
   useEffect(() => {
+    if (locked) return;
     const id = window.setInterval(refreshRuns, anyActive ? 3000 : 10_000);
     return () => window.clearInterval(id);
-  }, [refreshRuns, anyActive]);
+  }, [refreshRuns, anyActive, locked]);
 
   // ---- Start a run
   const handleStartRun = async () => {
@@ -267,14 +289,23 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ type: 'undo' }),
       });
-      const j = (await r.json()) as { restored?: string[]; error?: string };
+      const j = (await r.json()) as { restored?: string[]; skipped?: { tool: string; targetId: string; reason: string }[]; error?: string };
       if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
-      setUndoInfo(j.restored?.length ? `Restored: ${j.restored.join(', ')}` : 'Nothing to restore');
+      const skipNote = j.skipped?.length
+        ? ` · skipped ${j.skipped.length} (${j.skipped.map((s) => `${s.tool}: ${s.reason}`).join('; ')})`
+        : '';
+      setUndoInfo(
+        j.restored?.length || j.skipped?.length
+          ? `Restored: ${j.restored?.length ?? 0} target(s)${skipNote}`
+          : 'Nothing to restore'
+      );
       onAddLog({
         source: 'Agent',
         level: 'success',
         message: `Undo applied on run ${detail.id.slice(0, 8)}`,
-        detail: j.restored?.length ? `Restored ${j.restored.length} checkpoint(s)` : 'No open checkpoints',
+        detail: j.restored?.length
+          ? `Restored ${j.restored.length} checkpoint(s)${j.skipped?.length ? `, skipped ${j.skipped.length}` : ''}`
+          : 'No restorable checkpoints',
       });
     } catch (e) {
       setError((e as Error).message);
@@ -342,6 +373,25 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
           </div>
         )}
 
+        {locked ? (
+          <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 p-4 flex items-start gap-3">
+            <ShieldCheck className="w-5 h-5 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+            <div className="space-y-1.5">
+              <div className="text-sm font-semibold text-amber-800 dark:text-amber-200">
+                Runtime locked — owner session required
+              </div>
+              <p className="text-xs text-amber-700 dark:text-amber-300/90 max-w-2xl">
+                The agent runtime API now fails closed: every call to <span className="font-mono">/api/runs</span>,{' '}
+                <span className="font-mono">/api/runs/:id</span>, <span className="font-mono">/api/runs/:id/action</span> and{' '}
+                <span className="font-mono">/api/agents</span> must carry a signed-in owner session. No owner account
+                exists yet — bootstrap one from a trusted host via <span className="font-mono">POST /api/auth/setup</span>{' '}
+                (email + password ≥ 8 chars), then sign in with{' '}
+                <span className="font-mono">POST /api/auth/login</span> and reload this console. Until then, no runs can
+                be listed, started, approved, cancelled or undone — by design.
+              </p>
+            </div>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-4 items-start">
           {/* Left: start form + run list */}
           <div className="space-y-4 min-w-0">
@@ -745,6 +795,7 @@ export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: Runtim
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

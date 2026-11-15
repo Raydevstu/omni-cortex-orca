@@ -12,6 +12,9 @@ export type Decision = { decision: 'allow' | 'ask' | 'deny'; reason: string };
 export type GateAgent = {
   id: string;
   tools: string[];
+  /** MCP servers this agent may call. An mcp.* tool is denied unless its
+   *  server is listed here AND permissions.network is true. */
+  mcpServers?: string[];
   permissions: { fs: 'none' | 'read-only' | 'project-only'; network: boolean; shell: 'deny' | 'ask' | 'allow' };
   memory: { read: string[]; write: string[] };
   delegation: { canSpawn: boolean };
@@ -19,6 +22,16 @@ export type GateAgent = {
 
 /** Pure decision function. */
 export function decide(agent: GateAgent, tool: ToolDef, opts: { preApproved?: boolean } = {}): Decision {
+  // HARDENING (MCP): an mcp.<server>.<tool> call is denied unless the agent
+  // explicitly lists that server AND has network permission. This holds even
+  // if someone granted a broad 'mcp.*' wildcard in the tools list.
+  if (tool.name.startsWith('mcp.')) {
+    const server = tool.name.split('.')[1] ?? '';
+    if (!server || !(agent.mcpServers ?? []).includes(server))
+      return { decision: 'deny', reason: `mcp server '${server || '?'}' not listed for agent` };
+    if (!agent.permissions.network) return { decision: 'deny', reason: 'network disabled' };
+  }
+
   if (!agent.tools.includes(tool.name) && !agent.tools.includes(tool.name.split('.')[0] + '.*'))
     return { decision: 'deny', reason: 'tool not granted to agent' };
 

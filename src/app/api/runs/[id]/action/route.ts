@@ -3,7 +3,7 @@
 
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { apiGuard } from '@/lib/auth';
+import { requireOwnerSession } from '@/lib/auth';
 import { bootRuntime } from '@/lib/runtime/boot';
 import { resolvePlan, resolveTool, cancelRun } from '@/lib/runtime/runtime';
 import { undoRun } from '@/lib/runtime/undo';
@@ -16,7 +16,7 @@ const Body = z.discriminatedUnion('type', [
 ]);
 
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
-  const guard = await apiGuard(req, { mutation: true });
+  const guard = await requireOwnerSession(req, { mutation: true });
   if (!guard.ok) return NextResponse.json({ error: guard.error }, { status: guard.status });
   await bootRuntime();
   const { id } = await params;

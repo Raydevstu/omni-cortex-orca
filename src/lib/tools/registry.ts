@@ -14,6 +14,12 @@ export type ToolDef<S extends ZodTypeAny = ZodTypeAny> = {
   scope?: 'personal' | 'project' | 'knowledge' | 'agent';
   /** Return state needed to undo this call. Called BEFORE run for write tools. */
   snapshot?: (args: zNs.infer<S>, ctx: ToolCtx) => Promise<{ targetId: string; before: unknown } | null>;
+  /**
+   * Optional reverse operation for undo. Receives the `before` value captured
+   * by snapshot(). Tools without undo are skipped (and reported) by undoRun —
+   * they are never silently ignored.
+   */
+  undo?: (before: unknown, targetId: string, ctx: ToolCtx) => Promise<void>;
   run: (args: zNs.infer<S>, ctx: ToolCtx) => Promise<unknown>;
 };
 

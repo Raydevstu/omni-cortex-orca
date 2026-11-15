@@ -1,12 +1,12 @@
 // Blueprint step 8: agent catalog for the UI (server-side definitions only).
 
 import { NextResponse } from 'next/server';
-import { apiGuard } from '@/lib/auth';
+import { requireOwnerSession } from '@/lib/auth';
 import { bootRuntime } from '@/lib/runtime/boot';
 import { listRunnableAgents } from '@/lib/agents/load';
 
 export async function GET(req: Request) {
-  const guard = await apiGuard(req);
+  const guard = await requireOwnerSession(req);
   if (!guard.ok) return NextResponse.json({ error: guard.error }, { status: guard.status });
   await bootRuntime();
   const agents = await listRunnableAgents();

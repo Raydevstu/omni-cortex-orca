@@ -66,6 +66,9 @@ registry.register({
     const n = await kp().getNote(id);
     return n ? { targetId: id, before: n.body } : null;
   },
+  undo: async (before, targetId) => {
+    await kp().updateNote(targetId, String(before));
+  },
   run: async ({ id, body }) => {
     await kp().updateNote(id, body);
     return { ok: true };

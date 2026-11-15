@@ -88,4 +88,14 @@ export const PROVIDERS: ProviderConfig[] = [
   },
 ];
 
-export const router = new ProviderRouter(PROVIDERS, 60_000, zaiChat);
+/**
+ * The runtime-wide router singleton. Exposed as a live binding so the
+ * verification harness (scripts/verify-runtime.ts) can substitute a fake
+ * router with scripted responses — production code always uses `router.chat`.
+ */
+export let router = new ProviderRouter(PROVIDERS, 60_000, zaiChat);
+
+/** Test seam: swap the router singleton (live binding propagates to importers). */
+export function setRouterForTests(r: ProviderRouter): void {
+  router = r;
+}

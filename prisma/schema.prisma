@@ -85,6 +85,11 @@ model AgentRun {
   costUsd     Float    @default(0)
   result      String?
   error       String?
+  // Durable run lock: claim atomically via updateMany on (lockedUntil IS NULL
+  // OR lockedUntil < now); release in a finally, matched on lockToken so an
+  // expired-holder never releases a newer holder's lock.
+  lockedUntil DateTime?
+  lockToken   String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   steps       RunStep[]

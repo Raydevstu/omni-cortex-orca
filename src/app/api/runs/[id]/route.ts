@@ -1,12 +1,12 @@
 // Blueprint step 8: fetch a single run with steps, artifacts and checkpoints.
 
 import { NextResponse } from 'next/server';
-import { apiGuard } from '@/lib/auth';
+import { requireOwnerSession } from '@/lib/auth';
 import { bootRuntime } from '@/lib/runtime/boot';
 import { db } from '@/lib/db';
 
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
-  const guard = await apiGuard(req);
+  const guard = await requireOwnerSession(req);
   if (!guard.ok) return NextResponse.json({ error: guard.error }, { status: guard.status });
   await bootRuntime();
   const { id } = await params;

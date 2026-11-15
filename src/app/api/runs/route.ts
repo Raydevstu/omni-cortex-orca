@@ -4,7 +4,7 @@
 
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { apiGuard } from '@/lib/auth';
+import { requireOwnerSession } from '@/lib/auth';
 import { bootRuntime } from '@/lib/runtime/boot';
 import { startRun, advance } from '@/lib/runtime/runtime';
 import { db } from '@/lib/db';
@@ -16,7 +16,7 @@ const Body = z.object({
 });
 
 export async function POST(req: Request) {
-  const guard = await apiGuard(req, { mutation: true });
+  const guard = await requireOwnerSession(req, { mutation: true });
   if (!guard.ok) return NextResponse.json({ error: guard.error }, { status: guard.status });
   await bootRuntime();
   const b = Body.safeParse(await req.json().catch(() => null));
@@ -31,7 +31,7 @@ export async function POST(req: Request) {
 }
 
 export async function GET(req: Request) {
-  const guard = await apiGuard(req);
+  const guard = await requireOwnerSession(req);
   if (!guard.ok) return NextResponse.json({ error: guard.error }, { status: guard.status });
   await bootRuntime();
   const runs = await db.agentRun.findMany({

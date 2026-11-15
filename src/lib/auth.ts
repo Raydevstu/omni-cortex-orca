@@ -221,6 +221,39 @@ export type ApiGuardResult =
   | { ok: true; user: SessionUser | null; mode: AuthMode; viaAgent: boolean }
   | { ok: false; status: 401 | 403; error: string };
 
+/**
+ * Fail-closed owner session check for the agent-runtime routes
+ * (/api/runs, /api/runs/:id, /api/runs/:id/action, /api/agents).
+ *
+ * Uses the exact same session verification the owner-only routes use
+ * (apiGuard -> verifySessionToken -> role check), but it NEVER admits an
+ * anonymous request: in open mode (no accounts) there is no owner, so every
+ * request is rejected until one bootstraps and signs in. If any part of the
+ * chain cannot prove "signed-in owner", the request fails closed.
+ */
+export type OwnerGuardResult =
+  | { ok: true; user: SessionUser }
+  | { ok: false; status: 401 | 403; error: string };
+
+export async function requireOwnerSession(
+  req: Request,
+  opts: { mutation?: boolean } = {}
+): Promise<OwnerGuardResult> {
+  const guard = await apiGuard(req, opts);
+  if (!guard.ok) return guard;
+  if (!guard.user) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Agent runtime requires an owner session. Create the owner account and sign in first.',
+    };
+  }
+  if (guard.user.role !== 'owner') {
+    return { ok: false, status: 403, error: 'Agent runtime is owner-only.' };
+  }
+  return { ok: true, user: guard.user };
+}
+
 export async function apiGuard(req: Request, opts: ApiGuardOptions = {}): Promise<ApiGuardResult> {
   const trust = checkTrustedRequest(req);
   if (!trust.ok) return trust;
