@@ -1,0 +1,70 @@
+// CORTEX Harness / Second Brain OG AI Studio — data layer.
+// Ported from the original node:sqlite adapter to Prisma (SQLite) so it runs
+// on the platform standard stack. Function signatures are preserved, but all
+// functions are now async (Prisma Client is promise-based).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Setting {
+  key       String @id
+  value     String
+  updatedAt String
+}
+
+model UserAccount {
+  id           String   @id
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         String
+  lastLoginAt  String?
+  createdAt    String
+}
+
+model Project {
+  id          String @id
+  name        String
+  slug        String
+  description String
+  rootPath    String
+  createdAt   String
+  updatedAt   String
+}
+
+model Item {
+  id        String   @id
+  projectId String?
+  title     String
+  content   String
+  sourceApp String
+  metadata  String
+  createdAt String
+}
+
+model BrainAsset {
+  id        String   @id
+  projectId String?
+  filePath  String
+  mimeType  String
+  ocrText   String
+  createdAt String
+}
+
+model AuditEvent {
+  id         String   @id
+  projectId  String?
+  actorType  String
+  actorId    String?
+  eventType  String
+  entityType String
+  entityId   String
+  details    String
+  createdAt  String
+}
