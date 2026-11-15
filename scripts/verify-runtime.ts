@@ -457,8 +457,9 @@ test('UNIT judge: unparseable verdicts keep consuming rounds — max 2, then the
   const run = await getRun(runId);
   assertEq(run.status, 'succeeded', 'rounds exhausted -> run finishes (existing design)');
   const js = judgeSteps(run.steps);
-  assertEq(js.length, 2, 'exactly MAX_JUDGE_ROUNDS judge steps');
-  for (const s of js) {
+  assertEq(js.length, 3, 'MAX_JUDGE_ROUNDS judged rounds + the judge_unverified marker step');
+  assertEq(JSON.parse(js[js.length - 1].outputJson).judge_unverified, true, 'the added judge-kind step is the judge_unverified marker');
+  for (const s of js.slice(0, 2)) {
     const v = JSON.parse(s.outputJson) as { pass: boolean; unparseable?: boolean };
     assertEq(v.pass, false, 'no unparseable verdict may count as a pass');
     assertEq(v.unparseable, true, 'every unparseable verdict is flagged');
@@ -775,7 +776,7 @@ test('INTEG delegation: spawning disabled / target not allowed / depth limit', a
   run = await getRun(runId);
   dstep = run.steps.find((s) => s.kind === 'delegate');
   assertEq(dstep?.decision, 'deny', 'not-allowed delegate denied');
-  assertEq(JSON.parse(dstep?.outputJson ?? '{}').error, 'not allowed', 'not allowed reason');
+  assertEq(JSON.parse(dstep?.outputJson ?? '{}').error, 'agent not in allowed list', 'agent not in allowed list reason');
 
   script.reset();
   script.act = ['{"action":"delegate","agentId":"mini","task":"sub"}', finalJson('done')];
@@ -784,7 +785,7 @@ test('INTEG delegation: spawning disabled / target not allowed / depth limit', a
   run = await getRun(runId);
   dstep = run.steps.find((s) => s.kind === 'delegate');
   assertEq(dstep?.decision, 'deny', 'depth-limited delegate denied');
-  assertEq(JSON.parse(dstep?.outputJson ?? '{}').error, 'limit', 'limit reason');
+  assertEq(JSON.parse(dstep?.outputJson ?? '{}').error, 'depth limit', 'depth limit reason');
   assertEq(await db.agentRun.count({ where: { parentRunId: runId } }), 0, 'no child run created');
 });
 
@@ -820,7 +821,7 @@ test('INTEG delegation: allowed spawn runs the child; parent sees only a wrapped
   );
 });
 
-test('INTEG delegation: maxConcurrent counts paused children', async () => {
+test('INTEG delegation: a child that pauses for a human is cancelled, the parent is told, and the slot frees up', async () => {
   script.reset();
   const noteId = await seedNote('PAUSER-NOTE');
   script.act = [
@@ -828,6 +829,7 @@ test('INTEG delegation: maxConcurrent counts paused children', async () => {
     // the pauser child's own act turn: a write tool call, which pauses on 'ask'
     `{"action":"tool","tool":"brain.update","args":{"id":"${noteId}","body":"PAUSED-WRITE"}}`,
     '{"action":"delegate","agentId":"mini","task":"second subtask"}',
+    finalJson('mini result'),
     finalJson('parent done'),
   ];
   const runId = await startRun({ agentId: 'orch', task: 'concurrent delegation' });
@@ -837,12 +839,49 @@ test('INTEG delegation: maxConcurrent counts paused children', async () => {
   const dsteps = run.steps.filter((s) => s.kind === 'delegate');
   assertEq(dsteps.length, 2, 'two delegate attempts');
   assertEq(dsteps[0].decision, 'allow', 'first delegate allowed');
-  assertEq(dsteps[1].decision, 'deny', 'second delegate denied while the paused child is active');
-  assertEq(JSON.parse(dsteps[1].outputJson ?? '{}').error, 'limit', 'limit reason');
+  const firstSummary = JSON.parse(dsteps[0].outputJson ?? '{}') as { status?: string; error?: string };
+  assertEq(firstSummary.status, 'cancelled', 'the paused child was cancelled, not left awaiting_tool');
+  assertEq(firstSummary.error, 'child needed human approval and was cancelled', 'parent summary says the child needed approval');
+  assertEq(dsteps[1].decision, 'allow', 'second delegate allowed — the cancelled child freed the maxConcurrent slot');
   const children = await db.agentRun.findMany({ where: { parentRunId: runId } });
-  assertEq(children.length, 1, 'only one child run exists');
-  assertEq(children[0].status, 'awaiting_tool', 'child is paused on the write approval');
-  await cancelRun(children[0].id); // cleanup
+  assertEq(children.length, 2, 'two child runs: the cancelled pauser and the second mini child');
+  const pauser = children.find((c) => c.agentId === 'pauser');
+  const mini = children.find((c) => c.agentId === 'mini');
+  assert(!!pauser, 'pauser child exists');
+  assert(!!mini, 'mini child exists');
+  assertEq(pauser!.status, 'cancelled', 'paused child ends cancelled — no stranded child counts against maxConcurrent');
+  assertEq(mini!.status, 'succeeded', 'second child ran to completion');
+  const note = await db.item.findUniqueOrThrow({ where: { id: noteId } });
+  assertEq(note.content, 'PAUSER-NOTE', 'the cancelled child never wrote the note');
+});
+
+test('INTEG delegation: maxConcurrent 1 with an ACTIVE child denies the second delegate (concurrency limit)', async () => {
+  script.reset();
+  // advance(child) is awaited synchronously inside the parent's delegate branch, so a
+  // genuinely still-running child cannot exist while the parent is driving. Seeding a
+  // 'running' child row with the parent's parentRunId exercises the COUNTING LOGIC ONLY —
+  // this test does not exercise real parallelism.
+  const parentId = await startRun({ agentId: 'rich-parent', task: 'real concurrency enforcement' });
+  await db.agentRun.create({
+    data: {
+      agentId: 'mini',
+      task: 'long-running child',
+      depth: 1,
+      parentRunId: parentId,
+      status: 'running',
+      budgetJson: JSON.stringify({ maxTokensPerRun: 1000, maxCostUsd: 1, maxSteps: 5 }),
+      stateJson: JSON.stringify({ projectId: null }),
+    },
+  });
+  script.act = ['{"action":"delegate","agentId":"mini","task":"second subtask"}', finalJson('parent done')];
+  await advance(parentId);
+  const run = await getRun(parentId);
+  assertEq(run.status, 'succeeded', 'parent finishes after the denial');
+  const dsteps = run.steps.filter((s) => s.kind === 'delegate');
+  assertEq(dsteps.length, 1, 'one delegate attempt');
+  assertEq(dsteps[0].decision, 'deny', 'second delegation denied while one child is ACTIVE');
+  assertEq(JSON.parse(dsteps[0].outputJson ?? '{}').error, 'concurrency limit', 'exact concurrency limit reason');
+  assertEq(await db.agentRun.count({ where: { parentRunId: parentId } }), 1, 'no second child was created');
 });
 
 test('INTEG judge: max 2 revision rounds, third final accepted without another judge call', async () => {
@@ -854,7 +893,8 @@ test('INTEG judge: max 2 revision rounds, third final accepted without another j
   const run = await getRun(runId);
   assertEq(run.status, 'succeeded', 'run finishes after exhausting rounds');
   assertEq(run.result, 'v3-final', 'third final accepted');
-  assertEq(judgeSteps(run.steps).length, 2, 'exactly two judge steps');
+  assertEq(judgeSteps(run.steps).length, 3, 'two judged rounds + the judge_unverified marker step');
+  assertEq(JSON.parse(judgeSteps(run.steps)[2].outputJson).judge_unverified, true, 'the added judge-kind step is the judge_unverified marker');
   assertEq(script.calls.filter((c) => c.kind === 'judge').length, 2, 'no third judge call');
   const st = JSON.parse(run.stateJson) as { judgeRounds?: number };
   assertEq(st.judgeRounds, 2, 'judgeRounds capped at 2');
