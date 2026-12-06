@@ -1,0 +1,90 @@
+version: 1
+defaults:
+  timeout_ms: 45000
+  fallback: true
+  budget_day_usd: 5.00
+  project: ${ORCA_PROJECT:omni-cortex-orca}
+
+providers:
+  ollama-local:
+    kind: openai-compatible
+    baseUrl: ${OLLAMA_HOST:http://localhost:11434}/v1
+    apiKey: ollama
+    models:
+      - id: qwen2.5-coder:32b
+        cost_1m: 0
+        ctx: 32768
+      - id: llama3.1:8b
+        cost_1m: 0
+        ctx: 8192
+      - id: nomic-embed-text
+        cost_1m: 0
+        kind: embed
+    use_for: [embed, draft, offline]
+
+  openrouter:
+    kind: openai-compatible
+    baseUrl: https://openrouter.ai/api/v1
+    apiKey: ${OPENROUTER_API_KEY}
+    extraHeaders:
+      HTTP-Referer: https://omni-cortex-orca.local
+      X-Title: omni-cortex-orca
+    models:
+      - id: anthropic/claude-3.5-sonnet
+        cost_1m: 3.00
+      - id: openai/gpt-4o-mini
+        cost_1m: 0.15
+      - id: meta-llama/llama-3.1-70b-instruct
+        cost_1m: 0.35
+    use_for: [plan, code, review]
+
+  nvidia-nim:
+    kind: openai-compatible
+    baseUrl: https://integrate.api.nvidia.com/v1
+    apiKey: ${NVIDIA_NIM_API_KEY}
+    models:
+      - id: meta/llama-3.1-405b-instruct
+        cost_1m: 2.50
+      - id: mistralai/mixtral-8x22b-instruct-v0.1
+        cost_1m: 1.20
+    use_for: [code, reasoning]
+
+  opencode:
+    kind: opencode-passthrough
+    # OpenCode runs its own loop, we just pass model routing to it
+    # opencode.json in Phase 2 will reference the models above
+    command: opencode
+    models:
+      - id: github-copilot/claude-sonnet-4
+    use_for: [agent-loop]
+
+  web:
+    kind: research
+    tavilyKey: ${TAVILY_API_KEY}
+    braveKey: ${BRAVE_API_KEY}
+    use_for: [research, docs]
+
+routing:
+  # first match wins. Change order = change behavior. No code change.
+  rules:
+    - if: task==embed
+      use: ollama-local:nomic-embed-text
+    - if: task==draft
+      use: ollama-local:qwen2.5-coder:32b
+    - if: task==plan
+      use: openrouter:anthropic/claude-3.5-sonnet
+    - if: task==code
+      use: openrouter:anthropic/claude-3.5-sonnet
+    - if: task==code && offline==true
+      use: ollama-local:qwen2.5-coder:32b
+    - if: task==review
+      use: openrouter:openai/gpt-4o-mini
+    - if: task==reasoning
+      use: nvidia-nim:meta/llama-3.1-405b-instruct
+    - if: task==research
+      use: web:tavily
+  fallback_chain:
+    - ollama-local:qwen2.5-coder:32b
+    - openrouter:openai/gpt-4o-mini
+    - nvidia-nim:meta/llama-3.1-405b-instruct
+# To add a provider in 30s: add 8 lines under providers: + 1 rule. Done.

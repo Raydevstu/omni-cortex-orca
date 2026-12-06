@@ -1,0 +1,88 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "system",
+  "model": "openrouter/anthropic/claude-3.5-sonnet",
+  "small_model": "ollama-local/qwen2.5-coder:32b",
+  "provider": {
+    "ollama-local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "ollama-local",
+      "options": {
+        "baseURL": "${OLLAMA_HOST:http://localhost:11434}/v1",
+        "apiKey": "ollama"
+      },
+      "models": {
+        "qwen2.5-coder:32b": {
+          "name": "qwen2.5-coder:32b",
+          "tools": true
+        },
+        "llama3.1:8b": {
+          "name": "llama3.1:8b",
+          "tools": true
+        },
+        "nomic-embed-text": {
+          "name": "nomic-embed-text",
+          "tools": true
+        }
+      }
+    },
+    "openrouter": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "openrouter",
+      "options": {
+        "baseURL": "https://openrouter.ai/api/v1",
+        "apiKey": "{env:OPENROUTER_API_KEY}",
+        "headers": {
+          "HTTP-Referer": "https://omni-cortex-orca.local",
+          "X-Title": "omni-cortex-orca"
+        }
+      },
+      "models": {
+        "anthropic/claude-3.5-sonnet": {
+          "name": "anthropic/claude-3.5-sonnet",
+          "tools": true
+        },
+        "openai/gpt-4o-mini": {
+          "name": "openai/gpt-4o-mini",
+          "tools": true
+        },
+        "meta-llama/llama-3.1-70b-instruct": {
+          "name": "meta-llama/llama-3.1-70b-instruct",
+          "tools": true
+        }
+      }
+    },
+    "nvidia-nim": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "nvidia-nim",
+      "options": {
+        "baseURL": "https://integrate.api.nvidia.com/v1",
+        "apiKey": "{env:NVIDIA_NIM_API_KEY}"
+      },
+      "models": {
+        "meta/llama-3.1-405b-instruct": {
+          "name": "meta/llama-3.1-405b-instruct",
+          "tools": true
+        },
+        "mistralai/mixtral-8x22b-instruct-v0.1": {
+          "name": "mistralai/mixtral-8x22b-instruct-v0.1",
+          "tools": true
+        }
+      }
+    }
+  },
+  "mcp": {
+    "orca-memory": {
+      "type": "local",
+      "command": [
+        "npx",
+        "tsx",
+        ".opencode/mcp/memory-server.ts"
+      ],
+      "enabled": true
+    }
+  },
+  "instructions": [
+    "Before ANY code: call orca-memory recall (project + global). After ANY code: call orca-memory remember with cites file:line. If build fails: remember Error+Fix with FIXED_BY link. Providers come from providers/providers.yaml only."
+  ]
+}

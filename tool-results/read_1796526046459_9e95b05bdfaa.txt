@@ -1,0 +1,1161 @@
+     1→'use client';
+     2→
+     3→import React, { useEffect, useMemo, useRef, useState } from 'react';
+     4→import dynamic from 'next/dynamic';
+     5→import Markdown from 'react-markdown';
+     6→import {
+     7→  BookOpen,
+     8→  Brain,
+     9→  FilePlus2,
+    10→  GitBranch,
+    11→  Inbox,
+    12→  Loader2,
+    13→  Pin,
+    14→  Search,
+    15→  ShieldCheck,
+    16→  Sparkles,
+    17→  ZoomIn,
+    18→  ZoomOut,
+    19→} from 'lucide-react';
+    20→import { redactSecretsInText } from '@/lib/privacy-redactor';
+    21→import type {
+    22→  BrainFolder,
+    23→  BrainItem,
+    24→  CortexState,
+    25→  GraphEdge,
+    26→  GraphNode,
+    27→  GraphNodeType,
+    28→  InspectorTarget,
+    29→  KnowledgeTab,
+    30→  RunLogEntry,
+    31→  WikiPage,
+    32→} from '@/lib/types';
+    33→import { mapLibrarianResultToKnowledge } from './knowledge/ingestMapping';
+    34→
+    35→interface KnowledgeModuleProps {
+    36→  state: CortexState;
+    37→  activeTab: KnowledgeTab;
+    38→  onTabChange: (tab: KnowledgeTab) => void;
+    39→  selectedBrainId: string;
+    40→  onSelectBrain: (id: string) => void;
+    41→  selectedWikiId: string;
+    42→  onSelectWiki: (id: string) => void;
+    43→  onAddBrainItem: (item: BrainItem) => void;
+    44→  onUpdateBrainItem: (id: string, patch: Partial<BrainItem>) => void;
+    45→  onUpsertWikiPage: (page: WikiPage) => void;
+    46→  onMergeGraph: (nodes: GraphNode[], edges: GraphEdge[]) => void;
+    47→  onAddLog: (entry: Omit<RunLogEntry, 'id' | 'timestamp'>) => void;
+    48→  onInspect: (target: InspectorTarget) => void;
+    49→}
+    50→
+    51→const NODE_COLORS: Record<GraphNodeType, string> = {
+    52→  Project: '#6366f1',
+    53→  Document: '#10b981',
+    54→  Agent: '#f59e0b',
+    55→  Concept: '#0ea5e9',
+    56→  Model: '#ec4899',
+    57→  Workflow: '#f97316',
+    58→  Prompt: '#8b5cf6',
+    59→  Person: '#14b8a6',
+    60→};
+    61→
+    62→const NODE_TYPES = Object.keys(NODE_COLORS) as GraphNodeType[];
+    63→const FOLDERS: BrainFolder[] = ['Memories', 'Ideas', 'Notes', 'Goals', 'Tasks', 'People', 'Bookmarks', 'Journal'];
+    64→const GRAPH_BASE_WIDTH = 760;
+    65→const GRAPH_BASE_HEIGHT = 450;
+    66→
+    67→const Graph3D = dynamic(() => import('./knowledge/Graph3D').then((m) => m.Graph3D), {
+    68→  ssr: false,
+    69→  loading: () => (
+    70→    <div className="w-full h-full min-h-[440px] flex items-center justify-center text-xs text-slate-500">
+    71→      Loading 3D graph view...
+    72→    </div>
+    73→  ),
+    74→});
+    75→
+    76→interface RecentIngestEntry {
+    77→  id: string;
+    78→  title: string;
+    79→  time: string;
+    80→  status: 'filed' | 'failed';
+    81→  brainId?: string;
+    82→}
+    83→
+    84→function matchesBrainFilter(item: BrainItem, search: string, folder: string): boolean {
+    85→  if (folder !== 'ALL' && item.folder !== folder) return false;
+    86→  const q = search.trim().toLowerCase();
+    87→  if (!q) return true;
+    88→  return `${item.title} ${item.content} ${item.tags.join(' ')}`.toLowerCase().includes(q);
+    89→}
+    90→
+    91→export function KnowledgeModule({
+    92→  state,
+    93→  activeTab,
+    94→  onTabChange,
+    95→  selectedBrainId,
+    96→  onSelectBrain,
+    97→  selectedWikiId,
+    98→  onSelectWiki,
+    99→  onAddBrainItem,
+   100→  onUpdateBrainItem,
+   101→  onUpsertWikiPage,
+   102→  onMergeGraph,
+   103→  onAddLog,
+   104→  onInspect,
+   105→}: KnowledgeModuleProps) {
+   106→  const [brainSearch, setBrainSearch] = useState('');
+   107→  const [folderFilter, setFolderFilter] = useState<string>('ALL');
+   108→  const [editingBrain, setEditingBrain] = useState(false);
+   109→  const [draftTitle, setDraftTitle] = useState('');
+   110→  const [draftContent, setDraftContent] = useState('');
+   111→
+   112→  // Wiki controls
+   113→  const [wikiSearch, setWikiSearch] = useState('');
+   114→
+   115→  // Graph controls
+   116→  const [graphFilter, setGraphFilter] = useState<string>('ALL');
+   117→  const [graphViewMode, setGraphViewMode] = useState<'2d' | '3d'>('2d');
+   118→  const [graphZoom, setGraphZoom] = useState(1);
+   119→  const [graphPan, setGraphPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+   120→  const [isPanning, setIsPanning] = useState(false);
+   121→  const [activeNodeId, setActiveNodeId] = useState<string>('node-cortex');
+   122→  const svgRef = useRef<SVGSVGElement>(null);
+   123→  const panStartRef = useRef<{
+   124→    clientX: number;
+   125→    clientY: number;
+   126→    panX: number;
+   127→    panY: number;
+   128→  } | null>(null);
+   129→
+   130→  // Librarian Inbox state
+   131→  const [inboxTitle, setInboxTitle] = useState('');
+   132→  const [inboxProjectId, setInboxProjectId] = useState<string>('');
+   133→  const [inboxText, setInboxText] = useState('');
+   134→  const [ingesting, setIngesting] = useState(false);
+   135→  const [ingestSummary, setIngestSummary] = useState<string | null>(null);
+   136→  const [ingestError, setIngestError] = useState<string | null>(null);
+   137→  const [recentIngests, setRecentIngests] = useState<RecentIngestEntry[]>([]);
+   138→
+   139→  const filteredBrain = useMemo(
+   140→    () => state.brainItems.filter((item) => matchesBrainFilter(item, brainSearch, folderFilter)),
+   141→    [state.brainItems, brainSearch, folderFilter]
+   142→  );
+   143→
+   144→  const activeBrain =
+   145→    filteredBrain.find((b) => b.id === selectedBrainId) ?? filteredBrain[0] ?? null;
+   146→
+   147→  const prevActiveBrainIdRef = useRef<string | null>(activeBrain?.id ?? null);
+   148→  const justCreatedNoteIdRef = useRef<string | null>(null);
+   149→  useEffect(() => {
+   150→    const currentId = activeBrain?.id ?? null;
+   151→    if (prevActiveBrainIdRef.current !== currentId) {
+   152→      prevActiveBrainIdRef.current = currentId;
+   153→      if (currentId && justCreatedNoteIdRef.current === currentId) {
+   154→        justCreatedNoteIdRef.current = null;
+   155→        return;
+   156→      }
+   157→      justCreatedNoteIdRef.current = null;
+   158→      if (editingBrain) {
+   159→        const raf = requestAnimationFrame(() => setEditingBrain(false));
+   160→        return () => cancelAnimationFrame(raf);
+   161→      }
+   162→    }
+   163→  }, [activeBrain?.id, editingBrain]);
+   164→
+   165→  const brainById = useMemo(
+   166→    () => new Map(state.brainItems.map((item) => [item.id, item])),
+   167→    [state.brainItems]
+   168→  );
+   169→
+   170→  const filteredWiki = useMemo(() => {
+   171→    const q = wikiSearch.trim().toLowerCase();
+   172→    if (!q) return state.wikiPages;
+   173→    return state.wikiPages.filter((page) =>
+   174→      `${page.title} ${page.category} ${page.summary}`.toLowerCase().includes(q)
+   175→    );
+   176→  }, [state.wikiPages, wikiSearch]);
+   177→
+   178→  const activeWiki =
+   179→    filteredWiki.find((w) => w.id === selectedWikiId) ?? filteredWiki[0] ?? null;
+   180→
+   181→  const nodeById = useMemo(
+   182→    () => new Map(state.graphNodes.map((n) => [n.id, n])),
+   183→    [state.graphNodes]
+   184→  );
+   185→
+   186→  const effectiveActiveNodeId = activeNodeId && nodeById.has(activeNodeId) ? activeNodeId : null;
+   187→
+   188→  const privacyPreview = useMemo(() => redactSecretsInText(inboxText), [inboxText]);
+   189→
+   190→  const handleStartEditBrain = () => {
+   191→    if (!activeBrain) return;
+   192→    setDraftTitle(activeBrain.title);
+   193→    setDraftContent(activeBrain.content);
+   194→    setEditingBrain(true);
+   195→  };
+   196→
+   197→  const handleSaveBrainEdit = () => {
+   198→    if (!activeBrain) return;
+   199→    const safe = state.settings.redactSecretsOnIngest ? redactSecretsInText(draftContent).text : draftContent;
+   200→    onUpdateBrainItem(activeBrain.id, {
+   201→      title: draftTitle.trim() || activeBrain.title,
+   202→      content: safe,
+   203→      updatedAt: new Date().toISOString(),
+   204→    });
+   205→    setEditingBrain(false);
+   206→    onAddLog({
+   207→      source: 'Librarian',
+   208→      level: 'info',
+   209→      message: `Updated Brain note "${draftTitle.trim() || activeBrain.title}"`,
+   210→    });
+   211→  };
+   212→
+   213→  const confirmDiscardBrainEdits = (): boolean => {
+   214→    if (!editingBrain) return true;
+   215→    return window.confirm('Discard unsaved edits to the current note?');
+   216→  };
+   217→
+   218→  const handleTabClick = (nextTab: KnowledgeTab) => {
+   219→    if (nextTab === activeTab) return;
+   220→    if (activeTab === 'brain' && editingBrain) {
+   221→      if (!confirmDiscardBrainEdits()) {
+   222→        return;
+   223→      }
+   224→      setEditingBrain(false);
+   225→    }
+   226→    onTabChange(nextTab);
+   227→  };
+   228→
+   229→  const handleBrainSearchChange = (nextSearch: string) => {
+   230→    if (editingBrain && activeBrain && !matchesBrainFilter(activeBrain, nextSearch, folderFilter)) {
+   231→      if (!confirmDiscardBrainEdits()) {
+   232→        return;
+   233→      }
+   234→      setEditingBrain(false);
+   235→    }
+   236→    setBrainSearch(nextSearch);
+   237→  };
+   238→
+   239→  const handleFolderFilterChange = (nextFolder: string) => {
+   240→    if (editingBrain && activeBrain && !matchesBrainFilter(activeBrain, brainSearch, nextFolder)) {
+   241→      if (!confirmDiscardBrainEdits()) {
+   242→        return;
+   243→      }
+   244→      setEditingBrain(false);
+   245→    }
+   246→    setFolderFilter(nextFolder);
+   247→  };
+   248→
+   249→  const handleSelectBrainNote = (
+   250→    itemId: string,
+   251→    opts?: { ensureVisible?: boolean; switchToBrainTab?: boolean }
+   252→  ) => {
+   253→    if (editingBrain && activeBrain?.id !== itemId) {
+   254→      if (!confirmDiscardBrainEdits()) {
+   255→        return;
+   256→      }
+   257→    }
+   258→    if (opts?.ensureVisible && !filteredBrain.some((b) => b.id === itemId)) {
+   259→      setBrainSearch('');
+   260→      setFolderFilter('ALL');
+   261→    }
+   262→    if (opts?.switchToBrainTab && activeTab !== 'brain') {
+   263→      onTabChange('brain');
+   264→    }
+   265→    onSelectBrain(itemId);
+   266→    onInspect({ kind: 'brain', itemId });
+   267→    setEditingBrain(false);
+   268→  };
+   269→
+   270→  const handleCreateQuickNote = () => {
+   271→    if (editingBrain && !window.confirm('Discard unsaved edits to the current note?')) {
+   272→      return;
+   273→    }
+   274→    const newNote: BrainItem = {
+   275→      id: `brain-${Date.now()}`,
+   276→      title: 'Untitled Vault Note',
+   277→      folder: 'Notes',
+   278→      projectId: null,
+   279→      tags: ['draft'],
+   280→      content: 'Write markdown notes, architectural decisions, or [[backlinks]] here.',
+   281→      backlinks: [],
+   282→      pinned: false,
+   283→      updatedAt: new Date().toISOString(),
+   284→      source: 'Manual Note',
+   285→    };
+   286→    justCreatedNoteIdRef.current = newNote.id;
+   287→    onAddBrainItem(newNote);
+   288→    onSelectBrain(newNote.id);
+   289→    onInspect({ kind: 'brain', itemId: newNote.id });
+   290→    setDraftTitle(newNote.title);
+   291→    setDraftContent(newNote.content);
+   292→    setEditingBrain(true);
+   293→  };
+   294→
+   295→  const handleRunLibrarian = async (e: React.FormEvent) => {
+   296→    e.preventDefault();
+   297→    if (!inboxText.trim() || ingesting) return;
+   298→    setIngesting(true);
+   299→    setIngestError(null);
+   300→    setIngestSummary(null);
+   301→
+   302→    const project = state.projects.find((p) => p.id === inboxProjectId) ?? null;
+   303→
+   304→    onAddLog({
+   305→      source: 'Privacy',
+   306→      level: privacyPreview.redactionCount > 0 ? 'warn' : 'info',
+   307→      message:
+   308→        privacyPreview.redactionCount > 0
+   309→          ? `Redacted ${privacyPreview.redactionCount} secret pattern(s) before Librarian pipeline`
+   310→          : 'Privacy Guard verified clean input',
+   311→      detail: privacyPreview.matchedRules.join(', ') || undefined,
+   312→    });
+   313→
+   314→    try {
+   315→      const res = await fetch('/api/librarian', {
+   316→        method: 'POST',
+   317→        headers: { 'Content-Type': 'application/json' },
+   318→        body: JSON.stringify({
+   319→          title: inboxTitle.trim() || undefined,
+   320→          rawText: inboxText,
+   321→          sourceType: 'Inbox Drop',
+   322→          projectName: project?.name ?? null,
+   323→          redactSecrets: state.settings.redactSecretsOnIngest,
+   324→        }),
+   325→      });
+   326→      const data = await res.json();
+   327→      if (!res.ok) throw new Error(data.error || 'Librarian ingestion failed.');
+   328→
+   329→      const nowMs = Date.now();
+   330→      const mapped = mapLibrarianResultToKnowledge({
+   331→        result: data.result,
+   332→        redactedContent: data.redactedContent,
+   333→        projectId: project?.id ?? null,
+   334→        existingGraphNodes: state.graphNodes,
+   335→        timestampMs: nowMs,
+   336→        updatedAtIso: new Date(nowMs).toISOString(),
+   337→      });
+   338→
+   339→      onAddBrainItem(mapped.brainItem);
+   340→      onUpsertWikiPage(mapped.wikiPage);
+   341→      onMergeGraph(mapped.nodes, mapped.edges);
+   342→
+   343→      setRecentIngests((prev) => [
+   344→        {
+   345→          id: `ingest-${nowMs}`,
+   346→          title: mapped.brainItem.title,
+   347→          time: new Date(nowMs).toLocaleTimeString([], {
+   348→            hour: '2-digit',
+   349→            minute: '2-digit',
+   350→            second: '2-digit',
+   351→          }),
+   352→          status: 'filed',
+   353→          brainId: mapped.brainItem.id,
+   354→        },
+   355→        ...prev,
+   356→      ]);
+   357→
+   358→      setIngestSummary(
+   359→        `Filed "${mapped.brainItem.title}" into Brain (${mapped.validFolder}), compiled Wiki entry "${mapped.wikiPage.title}", added ${mapped.nodes.length} graph node(s), and redacted ${data.redactionCount} secret(s).`
+   360→      );
+   361→      setInboxTitle('');
+   362→      setInboxText('');
+   363→
+   364→      onAddLog({
+   365→        source: 'Librarian',
+   366→        level: 'success',
+   367→        message: `Ingested "${mapped.brainItem.title}" -> Brain + Wiki + ${mapped.nodes.length} Graph nodes (${data.latencyMs}ms)`,
+   368→        detail: `${data.chunksCount} chunk(s) · ${data.redactionCount} redaction(s)`,
+   369→      });
+   370→    } catch (err) {
+   371→      const msg = err instanceof Error ? err.message : 'Librarian failed.';
+   372→      const nowMs = Date.now();
+   373→      setIngestError(msg);
+   374→      setRecentIngests((prev) => [
+   375→        {
+   376→          id: `ingest-${nowMs}`,
+   377→          title: inboxTitle.trim() || 'Untitled Capture',
+   378→          time: new Date(nowMs).toLocaleTimeString([], {
+   379→            hour: '2-digit',
+   380→            minute: '2-digit',
+   381→            second: '2-digit',
+   382→          }),
+   383→          status: 'failed',
+   384→        },
+   385→        ...prev,
+   386→      ]);
+   387→      onAddLog({ source: 'Librarian', level: 'error', message: msg });
+   388→    } finally {
+   389→      setIngesting(false);
+   390→    }
+   391→  };
+   392→
+   393→  const visibleNodes = useMemo(() => {
+   394→    if (graphFilter === 'ALL') return state.graphNodes;
+   395→    return state.graphNodes.filter((n) => n.type === graphFilter);
+   396→  }, [state.graphNodes, graphFilter]);
+   397→
+   398→  const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
+   399→
+   400→  const visibleEdges = useMemo(
+   401→    () => state.graphEdges.filter((e) => visibleNodeIds.has(e.source) && visibleNodeIds.has(e.target)),
+   402→    [state.graphEdges, visibleNodeIds]
+   403→  );
+   404→
+   405→  const handleSelectGraphNode = (nodeId: string) => {
+   406→    setActiveNodeId(nodeId);
+   407→    onInspect({ kind: 'node', nodeId });
+   408→  };
+   409→
+   410→  return (
+   411→    <div className="flex flex-col h-full">
+   412→      {/* Sub-module Tabs */}
+   413→      <div className="px-6 py-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 flex flex-wrap items-center justify-between gap-4 shrink-0">
+   414→        <div
+   415→          role="tablist"
+   416→          aria-label="Knowledge sections"
+   417→          className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80"
+   418→        >
+   419→          {[
+   420→            { id: 'brain' as const, label: 'Brain Vault', icon: <Brain className="w-3.5 h-3.5" /> },
+   421→            { id: 'wiki' as const, label: 'LLM Wiki', icon: <BookOpen className="w-3.5 h-3.5" /> },
+   422→            { id: 'graph' as const, label: 'Knowledge Graph', icon: <GitBranch className="w-3.5 h-3.5" /> },
+   423→            { id: 'inbox' as const, label: 'Inbox (Librarian)', icon: <Inbox className="w-3.5 h-3.5" /> },
+   424→          ].map((t) => (
+   425→            <button
+   426→              key={t.id}
+   427→              type="button"
+   428→              role="tab"
+   429→              aria-selected={activeTab === t.id}
+   430→              onClick={() => handleTabClick(t.id)}
+   431→              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+   432→                activeTab === t.id
+   433→                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+   434→                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+   435→              }`}
+   436→            >
+   437→              {t.icon}
+   438→              <span>{t.label}</span>
+   439→            </button>
+   440→          ))}
+   441→        </div>
+   442→
+   443→        <div className="text-xs font-mono tabular-nums text-slate-500">
+   444→          {state.brainItems.length} notes · {state.wikiPages.length} wiki pages · {state.graphNodes.length} nodes
+   445→        </div>
+   446→      </div>
+   447→
+   448→      {/* Tab Content */}
+   449→      <div className="flex-1 overflow-y-auto">
+   450→        {activeTab === 'brain' && (
+   451→          <div className="grid grid-cols-1 lg:grid-cols-12 h-full min-h-[540px]">
+   452→            {/* Left List */}
+   453→            <div className="lg:col-span-4 border-r border-slate-200 dark:border-slate-800 flex flex-col bg-white dark:bg-slate-900/40 min-h-0">
+   454→              <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5 shrink-0">
+   455→                <div className="flex items-center gap-2">
+   456→                  <div className="relative flex-1">
+   457→                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+   458→                    <input
+   459→                      value={brainSearch}
+   460→                      onChange={(e) => handleBrainSearchChange(e.target.value)}
+   461→                      placeholder="Filter vault..."
+   462→                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   463→                    />
+   464→                  </div>
+   465→                  <button
+   466→                    type="button"
+   467→                    onClick={handleCreateQuickNote}
+   468→                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 whitespace-nowrap"
+   469→                  >
+   470→                    <FilePlus2 className="w-3.5 h-3.5" />
+   471→                    Note
+   472→                  </button>
+   473→                </div>
+   474→
+   475→                <select
+   476→                  aria-label="Filter folder"
+   477→                  value={folderFilter}
+   478→                  onChange={(e) => handleFolderFilterChange(e.target.value)}
+   479→                  className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
+   480→                >
+   481→                  <option value="ALL">All Vault Folders ({state.brainItems.length})</option>
+   482→                  {FOLDERS.map((f) => (
+   483→                    <option key={f} value={f}>
+   484→                      {f} ({state.brainItems.filter((b) => b.folder === f).length})
+   485→                    </option>
+   486→                  ))}
+   487→                </select>
+   488→              </div>
+   489→
+   490→              <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+   491→                {filteredBrain.length === 0 ? (
+   492→                  <div className="p-6 text-center text-xs text-slate-500">
+   493→                    No notes match the current filter.
+   494→                  </div>
+   495→                ) : (
+   496→                  filteredBrain.map((item) => {
+   497→                    const selected = activeBrain?.id === item.id;
+   498→                    return (
+   499→                      <button
+   500→                        key={item.id}
+   501→                        type="button"
+   502→                        onClick={() => handleSelectBrainNote(item.id)}
+   503→                        className={`w-full p-3.5 text-left transition-colors ${
+   504→                          selected
+   505→                            ? 'bg-indigo-50/70 dark:bg-indigo-950/40'
+   506→                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+   507→                        }`}
+   508→                      >
+   509→                        <div className="flex items-center justify-between gap-2">
+   510→                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+   511→                            {item.title}
+   512→                          </span>
+   513→                          {item.pinned && <Pin className="w-3 h-3 text-indigo-500 shrink-0" />}
+   514→                        </div>
+   515→                        <div className="mt-1 text-[11px] text-slate-500 truncate">
+   516→                          {item.folder} · {item.tags.join(' · ')}
+   517→                        </div>
+   518→                      </button>
+   519→                    );
+   520→                  })
+   521→                )}
+   522→              </div>
+   523→            </div>
+   524→
+   525→            {/* Right Markdown Editor / Reader */}
+   526→            <div className="lg:col-span-8 p-6 overflow-y-auto min-h-0">
+   527→              {activeBrain ? (
+   528→                <div className="max-w-3xl space-y-5">
+   529→                  <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+   530→                    <div>
+   531→                      <div className="text-xs font-mono text-slate-500">
+   532→                        {activeBrain.folder} · {activeBrain.source ?? 'Vault'} · {activeBrain.tags.join(' · ')}
+   533→                      </div>
+   534→                      {editingBrain ? (
+   535→                        <input
+   536→                          value={draftTitle}
+   537→                          onChange={(e) => setDraftTitle(e.target.value)}
+   538→                          className="mt-2 w-full px-3 py-1.5 text-lg font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+   539→                        />
+   540→                      ) : (
+   541→                        <h2 className="mt-1 text-xl font-semibold text-slate-900 dark:text-white">
+   542→                          {activeBrain.title}
+   543→                        </h2>
+   544→                      )}
+   545→                    </div>
+   546→
+   547→                    <div className="flex items-center gap-2 shrink-0">
+   548→                      <button
+   549→                        type="button"
+   550→                        onClick={() => onUpdateBrainItem(activeBrain.id, { pinned: !activeBrain.pinned })}
+   551→                        className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800"
+   552→                      >
+   553→                        {activeBrain.pinned ? 'Unpin' : 'Pin'}
+   554→                      </button>
+   555→                      {editingBrain ? (
+   556→                        <button
+   557→                          type="button"
+   558→                          onClick={handleSaveBrainEdit}
+   559→                          className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+   560→                        >
+   561→                          Save Note
+   562→                        </button>
+   563→                      ) : (
+   564→                        <button
+   565→                          type="button"
+   566→                          onClick={handleStartEditBrain}
+   567→                          className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900"
+   568→                        >
+   569→                          Edit Markdown
+   570→                        </button>
+   571→                      )}
+   572→                    </div>
+   573→                  </div>
+   574→
+   575→                  {editingBrain ? (
+   576→                    <textarea
+   577→                      rows={14}
+   578→                      value={draftContent}
+   579→                      onChange={(e) => setDraftContent(e.target.value)}
+   580→                      className="w-full p-4 text-sm font-mono rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 leading-relaxed"
+   581→                    />
+   582→                  ) : (
+   583→                    <div className="prose prose-sm dark:prose-invert max-w-none">
+   584→                      <Markdown>{activeBrain.content}</Markdown>
+   585→                    </div>
+   586→                  )}
+   587→
+   588→                  {activeBrain.backlinks.length > 0 && (
+   589→                    <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+   590→                      <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+   591→                        Backlinks
+   592→                      </div>
+   593→                      <div className="flex flex-wrap gap-2">
+   594→                        {activeBrain.backlinks.map((ref) => {
+   595→                          const normalized = ref.trim().toLowerCase();
+   596→                          const targetNote =
+   597→                            brainById.get(ref) ??
+   598→                            state.brainItems.find((b) => b.title.toLowerCase() === normalized);
+   599→                          if (targetNote) {
+   600→                            return (
+   601→                              <button
+   602→                                key={ref}
+   603→                                type="button"
+   604→                                onClick={() => handleSelectBrainNote(targetNote.id, { ensureVisible: true })}
+   605→                                className="px-2.5 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors"
+   606→                              >
+   607→                                {targetNote.title}
+   608→                              </button>
+   609→                            );
+   610→                          }
+   611→                          return (
+   612→                            <span
+   613→                              key={ref}
+   614→                              className="px-2.5 py-1 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-800 text-slate-400"
+   615→                            >
+   616→                              {ref}
+   617→                            </span>
+   618→                          );
+   619→                        })}
+   620→                      </div>
+   621→                    </div>
+   622→                  )}
+   623→                </div>
+   624→              ) : (
+   625→                <div className="py-20 text-center text-sm text-slate-500">
+   626→                  {state.brainItems.length > 0 && filteredBrain.length === 0
+   627→                    ? 'No notes match the current filter.'
+   628→                    : 'Select or create a Brain note.'}
+   629→                </div>
+   630→              )}
+   631→            </div>
+   632→          </div>
+   633→        )}
+   634→
+   635→        {activeTab === 'wiki' && (
+   636→          <div className="grid grid-cols-1 lg:grid-cols-12 h-full min-h-[540px]">
+   637→            <div className="lg:col-span-4 border-r border-slate-200 dark:border-slate-800 flex flex-col bg-white dark:bg-slate-900/40 min-h-0">
+   638→              <div className="p-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
+   639→                <div className="relative">
+   640→                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+   641→                  <input
+   642→                    value={wikiSearch}
+   643→                    onChange={(e) => setWikiSearch(e.target.value)}
+   644→                    placeholder="Filter wiki pages..."
+   645→                    aria-label="Filter wiki pages"
+   646→                    className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   647→                  />
+   648→                </div>
+   649→              </div>
+   650→
+   651→              <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+   652→                {filteredWiki.length === 0 ? (
+   653→                  <div className="p-6 text-center text-xs text-slate-500">
+   654→                    No wiki pages match the current search.
+   655→                  </div>
+   656→                ) : (
+   657→                  filteredWiki.map((page) => {
+   658→                    const selected = activeWiki?.id === page.id;
+   659→                    return (
+   660→                      <button
+   661→                        key={page.id}
+   662→                        type="button"
+   663→                        onClick={() => {
+   664→                          onSelectWiki(page.id);
+   665→                          onInspect({ kind: 'wiki', pageId: page.id });
+   666→                        }}
+   667→                        className={`w-full p-4 text-left transition-colors ${
+   668→                          selected
+   669→                            ? 'bg-indigo-50/70 dark:bg-indigo-950/40'
+   670→                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+   671→                        }`}
+   672→                      >
+   673→                        <div className="text-xs font-mono text-indigo-600 dark:text-indigo-400">{page.category}</div>
+   674→                        <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-white">{page.title}</div>
+   675→                        <div className="mt-1 text-xs text-slate-500 line-clamp-2">{page.summary}</div>
+   676→                        <div className="mt-2 text-[11px] font-mono tabular-nums text-slate-400">
+   677→                          {page.citations.length} source citation(s) · Compiled by {page.compiledBy}
+   678→                        </div>
+   679→                      </button>
+   680→                    );
+   681→                  })
+   682→                )}
+   683→              </div>
+   684→            </div>
+   685→
+   686→            <div className="lg:col-span-8 p-6 overflow-y-auto min-h-0">
+   687→              {activeWiki ? (
+   688→                <article className="max-w-3xl space-y-5">
+   689→                  <div className="pb-4 border-b border-slate-200 dark:border-slate-800">
+   690→                    <div className="text-xs font-mono text-slate-500">
+   691→                      LLM Wiki · {activeWiki.category} · Compiled by {activeWiki.compiledBy}
+   692→                    </div>
+   693→                    <h2 className="mt-1 text-2xl font-semibold text-slate-900 dark:text-white">
+   694→                      {activeWiki.title}
+   695→                    </h2>
+   696→                    <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">{activeWiki.summary}</p>
+   697→                  </div>
+   698→                  <div className="prose prose-sm dark:prose-invert max-w-none">
+   699→                    <Markdown>{activeWiki.content}</Markdown>
+   700→                  </div>
+   701→
+   702→                  <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+   703→                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+   704→                      Source Citations
+   705→                    </div>
+   706→                    {activeWiki.citations.length === 0 ? (
+   707→                      <div className="text-xs text-slate-500">No source citations linked.</div>
+   708→                    ) : (
+   709→                      <ul className="space-y-1.5">
+   710→                        {activeWiki.citations.map((citationId) => {
+   711→                          const sourceNote = brainById.get(citationId);
+   712→                          if (!sourceNote) {
+   713→                            return (
+   714→                              <li
+   715→                                key={citationId}
+   716→                                className="text-xs font-mono text-slate-400"
+   717→                              >
+   718→                                missing source ({citationId})
+   719→                              </li>
+   720→                            );
+   721→                          }
+   722→                          return (
+   723→                            <li key={citationId}>
+   724→                              <button
+   725→                                type="button"
+   726→                                onClick={() =>
+   727→                                  handleSelectBrainNote(sourceNote.id, {
+   728→                                    ensureVisible: true,
+   729→                                    switchToBrainTab: true,
+   730→                                  })
+   731→                                }
+   732→                                className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline text-left"
+   733→                              >
+   734→                                {sourceNote.title}
+   735→                              </button>
+   736→                            </li>
+   737→                          );
+   738→                        })}
+   739→                      </ul>
+   740→                    )}
+   741→                  </div>
+   742→                </article>
+   743→              ) : (
+   744→                <div className="py-20 text-center text-sm text-slate-500">
+   745→                  {state.wikiPages.length > 0 && filteredWiki.length === 0
+   746→                    ? 'No wiki pages match the current search.'
+   747→                    : 'Select a Wiki topic page.'}
+   748→                </div>
+   749→              )}
+   750→            </div>
+   751→          </div>
+   752→        )}
+   753→
+   754→        {activeTab === 'graph' && (
+   755→          <div className="p-6 space-y-4 h-full flex flex-col">
+   756→            <div className="flex flex-wrap items-center justify-between gap-3">
+   757→              <div className="flex flex-wrap items-center gap-1.5">
+   758→                {(['ALL', ...NODE_TYPES] as const).map((t) => (
+   759→                  <button
+   760→                    key={t}
+   761→                    type="button"
+   762→                    onClick={() => setGraphFilter(t)}
+   763→                    className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors ${
+   764→                      graphFilter === t
+   765→                        ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+   766→                        : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+   767→                    }`}
+   768→                  >
+   769→                    {t}
+   770→                  </button>
+   771→                ))}
+   772→              </div>
+   773→              <div className="flex items-center gap-2">
+   774→                <div
+   775→                  role="group"
+   776→                  aria-label="Graph view mode"
+   777→                  className="inline-flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900"
+   778→                >
+   779→                  <button
+   780→                    type="button"
+   781→                    aria-pressed={graphViewMode === '2d'}
+   782→                    onClick={() => setGraphViewMode('2d')}
+   783→                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+   784→                      graphViewMode === '2d'
+   785→                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+   786→                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+   787→                    }`}
+   788→                  >
+   789→                    2D
+   790→                  </button>
+   791→                  <button
+   792→                    type="button"
+   793→                    aria-pressed={graphViewMode === '3d'}
+   794→                    onClick={() => setGraphViewMode('3d')}
+   795→                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+   796→                      graphViewMode === '3d'
+   797→                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+   798→                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+   799→                    }`}
+   800→                  >
+   801→                    3D
+   802→                  </button>
+   803→                </div>
+   804→
+   805→                {graphViewMode === '2d' && (
+   806→                  <div className="flex items-center gap-1.5">
+   807→                    <button
+   808→                      type="button"
+   809→                      onClick={() => setGraphZoom((z) => Math.max(0.7, Math.round((z - 0.15) * 100) / 100))}
+   810→                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800"
+   811→                      aria-label="Zoom out graph"
+   812→                    >
+   813→                      <ZoomOut className="w-4 h-4" />
+   814→                    </button>
+   815→                    <span className="text-xs font-mono tabular-nums px-2">{Math.round(graphZoom * 100)}%</span>
+   816→                    <button
+   817→                      type="button"
+   818→                      onClick={() => setGraphZoom((z) => Math.min(1.6, Math.round((z + 0.15) * 100) / 100))}
+   819→                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800"
+   820→                      aria-label="Zoom in graph"
+   821→                    >
+   822→                      <ZoomIn className="w-4 h-4" />
+   823→                    </button>
+   824→                  </div>
+   825→                )}
+   826→              </div>
+   827→            </div>
+   828→
+   829→            <div className="flex-1 min-h-[440px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 overflow-hidden relative">
+   830→              {graphViewMode === '3d' ? (
+   831→                <Graph3D
+   832→                  nodes={visibleNodes}
+   833→                  edges={visibleEdges}
+   834→                  activeNodeId={effectiveActiveNodeId}
+   835→                  onSelectNode={handleSelectGraphNode}
+   836→                  nodeColors={NODE_COLORS}
+   837→                  onSwitchTo2D={() => setGraphViewMode('2d')}
+   838→                />
+   839→              ) : (() => {
+   840→                const vbWidth = GRAPH_BASE_WIDTH / graphZoom;
+   841→                const vbHeight = GRAPH_BASE_HEIGHT / graphZoom;
+   842→                const vbX = (GRAPH_BASE_WIDTH - vbWidth) / 2 + graphPan.x;
+   843→                const vbY = (GRAPH_BASE_HEIGHT - vbHeight) / 2 + graphPan.y;
+   844→                return (
+   845→                  <svg
+   846→                    ref={svgRef}
+   847→                    viewBox={`${vbX} ${vbY} ${vbWidth} ${vbHeight}`}
+   848→                    className={`w-full h-full select-none ${
+   849→                      isPanning ? 'cursor-grabbing' : 'cursor-grab'
+   850→                    }`}
+   851→                    onPointerDown={(e) => {
+   852→                      if (e.button !== 0) return;
+   853→                      panStartRef.current = {
+   854→                        clientX: e.clientX,
+   855→                        clientY: e.clientY,
+   856→                        panX: graphPan.x,
+   857→                        panY: graphPan.y,
+   858→                      };
+   859→                      setIsPanning(true);
+   860→                      e.currentTarget.setPointerCapture?.(e.pointerId);
+   861→                    }}
+   862→                    onPointerMove={(e) => {
+   863→                      const start = panStartRef.current;
+   864→                      if (!start || !svgRef.current) return;
+   865→                      const rect = svgRef.current.getBoundingClientRect();
+   866→                      if (rect.width <= 0 || rect.height <= 0) return;
+   867→                      const scale = Math.max(vbWidth / rect.width, vbHeight / rect.height);
+   868→                      const dx = (e.clientX - start.clientX) * scale;
+   869→                      const dy = (e.clientY - start.clientY) * scale;
+   870→                      setGraphPan({
+   871→                        x: Math.max(-500, Math.min(500, start.panX - dx)),
+   872→                        y: Math.max(-350, Math.min(350, start.panY - dy)),
+   873→                      });
+   874→                    }}
+   875→                    onPointerUp={(e) => {
+   876→                      if (panStartRef.current) {
+   877→                        panStartRef.current = null;
+   878→                        setIsPanning(false);
+   879→                        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+   880→                          e.currentTarget.releasePointerCapture(e.pointerId);
+   881→                        }
+   882→                      }
+   883→                    }}
+   884→                    onPointerCancel={(e) => {
+   885→                      if (panStartRef.current) {
+   886→                        panStartRef.current = null;
+   887→                        setIsPanning(false);
+   888→                        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+   889→                          e.currentTarget.releasePointerCapture(e.pointerId);
+   890→                        }
+   891→                      }
+   892→                    }}
+   893→                  >
+   894→                    <defs>
+   895→                      <marker
+   896→                        id="arrow"
+   897→                        viewBox="0 0 10 10"
+   898→                        refX="20"
+   899→                        refY="5"
+   900→                        markerWidth="6"
+   901→                        markerHeight="6"
+   902→                        orient="auto-start-reverse"
+   903→                      >
+   904→                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+   905→                      </marker>
+   906→                    </defs>
+   907→
+   908→                    {visibleEdges.map((edge) => {
+   909→                      const src = nodeById.get(edge.source);
+   910→                      const tgt = nodeById.get(edge.target);
+   911→                      if (!src || !tgt) return null;
+   912→                      const highlighted =
+   913→                        effectiveActiveNodeId !== null &&
+   914→                        (effectiveActiveNodeId === src.id || effectiveActiveNodeId === tgt.id);
+   915→                      const midX = (src.x + tgt.x) / 2;
+   916→                      const midY = (src.y + tgt.y) / 2;
+   917→                      return (
+   918→                        <g key={edge.id}>
+   919→                          <line
+   920→                            x1={src.x}
+   921→                            y1={src.y}
+   922→                            x2={tgt.x}
+   923→                            y2={tgt.y}
+   924→                            stroke={highlighted ? '#6366f1' : '#475569'}
+   925→                            strokeOpacity={highlighted ? 0.9 : 0.35}
+   926→                            strokeWidth={highlighted ? 2 : 1.2}
+   927→                            markerEnd="url(#arrow)"
+   928→                          />
+   929→                          {highlighted && (
+   930→                            <text
+   931→                              x={midX}
+   932→                              y={midY - 4}
+   933→                              textAnchor="middle"
+   934→                              className="fill-slate-400 text-[9px] font-mono"
+   935→                            >
+   936→                              {edge.relation}
+   937→                            </text>
+   938→                          )}
+   939→                        </g>
+   940→                      );
+   941→                    })}
+   942→
+   943→                    {visibleNodes.map((node) => {
+   944→                      const isActive = effectiveActiveNodeId === node.id;
+   945→                      const color = NODE_COLORS[node.type] ?? '#6366f1';
+   946→                      const selectNode = () => handleSelectGraphNode(node.id);
+   947→                      return (
+   948→                        <g
+   949→                          key={node.id}
+   950→                          transform={`translate(${node.x}, ${node.y})`}
+   951→                          className="group cursor-pointer focus:outline-none"
+   952→                          tabIndex={0}
+   953→                          role="button"
+   954→                          aria-label={`${node.label}, ${node.type}`}
+   955→                          onPointerDown={(e) => e.stopPropagation()}
+   956→                          onClick={selectNode}
+   957→                          onKeyDown={(e) => {
+   958→                            if (e.key === 'Enter' || e.key === ' ') {
+   959→                              e.preventDefault();
+   960→                              selectNode();
+   961→                            }
+   962→                          }}
+   963→                        >
+   964→                          <circle
+   965→                            r={isActive ? 23 : 19}
+   966→                            fill="none"
+   967→                            stroke="#6366f1"
+   968→                            strokeWidth={2.5}
+   969→                            className="opacity-0 group-focus-visible:opacity-100 pointer-events-none transition-opacity"
+   970→                          />
+   971→                          <circle
+   972→                            r={isActive ? 18 : 14}
+   973→                            fill={color}
+   974→                            fillOpacity={isActive ? 0.95 : 0.8}
+   975→                            stroke={isActive ? '#ffffff' : color}
+   976→                            strokeWidth={isActive ? 2.5 : 1}
+   977→                          />
+   978→                          <text
+   979→                            y={28}
+   980→                            textAnchor="middle"
+   981→                            className="fill-slate-800 dark:fill-slate-200 text-[11px] font-medium"
+   982→                          >
+   983→                            {node.label}
+   984→                          </text>
+   985→                          <text y={40} textAnchor="middle" className="fill-slate-400 text-[9px] font-mono">
+   986→                            {node.type}
+   987→                          </text>
+   988→                        </g>
+   989→                      );
+   990→                    })}
+   991→                  </svg>
+   992→                );
+   993→              })()}
+   994→            </div>
+   995→          </div>
+   996→        )}
+   997→
+   998→        {activeTab === 'inbox' && (
+   999→          <div className="p-6 max-w-4xl mx-auto space-y-6">
+  1000→            <div>
+  1001→              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+  1002→                Librarian Ingestion Pipeline
+  1003→              </h2>
+  1004→              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+  1005→                Paste meeting notes, architecture RFCs, code snippets, or research captures. The Privacy Guard redacts secrets first, then the Librarian classifies, compiles a Wiki entry, and updates the Knowledge Graph.
+  1006→              </p>
+  1007→            </div>
+  1008→
+  1009→            <form
+  1010→              onSubmit={handleRunLibrarian}
+  1011→              className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 space-y-4"
+  1012→            >
+  1013→              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+  1014→                <div>
+  1015→                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+  1016→                    Title Hint (optional)
+  1017→                  </label>
+  1018→                  <input
+  1019→                    value={inboxTitle}
+  1020→                    onChange={(e) => setInboxTitle(e.target.value)}
+  1021→                    placeholder="e.g., sqlite-vec Migration Plan"
+  1022→                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+  1023→                  />
+  1024→                </div>
+  1025→                <div>
+  1026→                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+  1027→                    Assign Project Space
+  1028→                  </label>
+  1029→                  <select
+  1030→                    value={inboxProjectId}
+  1031→                    onChange={(e) => setInboxProjectId(e.target.value)}
+  1032→                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+  1033→                  >
+  1034→                    <option value="">Global Knowledge (Brain + Wiki)</option>
+  1035→                    {state.projects.map((p) => (
+  1036→                      <option key={p.id} value={p.id}>
+  1037→                        {p.name}
+  1038→                      </option>
+  1039→                    ))}
+  1040→                  </select>
+  1041→                </div>
+  1042→              </div>
+  1043→
+  1044→              <div>
+  1045→                <div className="flex items-center justify-between mb-1">
+  1046→                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+  1047→                    Raw Capture Content
+  1048→                  </label>
+  1049→                  <button
+  1050→                    type="button"
+  1051→                    onClick={() => {
+  1052→                      setInboxTitle('Hybrid Vector + FTS5 Retrieval Spec');
+  1053→                      setInboxText(
+  1054→                        'Architecture decision: replace the 3,000-item in-memory vector cap with paginated sqlite-vec queries paired with FTS5 BM25 ranking. Never send raw credentials like sk-test-FAKE-000000000000 to external endpoints.'
+  1055→                      );
+  1056→                    }}
+  1057→                    className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+  1058→                  >
+  1059→                    Load Sample With Secret Redaction Test
+  1060→                  </button>
+  1061→                </div>
+  1062→                <textarea
+  1063→                  rows={8}
+  1064→                  value={inboxText}
+  1065→                  onChange={(e) => setInboxText(e.target.value)}
+  1066→                  placeholder="Paste any markdown, PDF excerpt, terminal output, or research article..."
+  1067→                  className="w-full p-3 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 font-mono"
+  1068→                />
+  1069→              </div>
+  1070→
+  1071→              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+  1072→                <div className="flex items-center gap-2 text-xs text-slate-500">
+  1073→                  <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+  1074→                  <span>
+  1075→                    {privacyPreview.redactionCount > 0
+  1076→                      ? `Privacy Guard (client-side preview only; the server redacts): detected ${privacyPreview.redactionCount} secret pattern(s) (${privacyPreview.matchedRules.join(', ')}).`
+  1077→                      : 'Privacy Guard (client-side preview only; the server redacts): API keys, AWS IDs, and tokens are redacted automatically.'}
+  1078→                  </span>
+  1079→                </div>
+  1080→
+  1081→                <button
+  1082→                  type="submit"
+  1083→                  disabled={ingesting || !inboxText.trim()}
+  1084→                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+  1085→                >
+  1086→                  {ingesting ? (
+  1087→                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+  1088→                  ) : (
+  1089→                    <Sparkles className="w-3.5 h-3.5" />
+  1090→                  )}
+  1091→                  <span>{ingesting ? 'Running Librarian...' : 'Run Librarian Pipeline'}</span>
+  1092→                </button>
+  1093→              </div>
+  1094→            </form>
+  1095→
+  1096→            {ingestError && (
+  1097→              <div className="p-3.5 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
+  1098→                {ingestError}
+  1099→              </div>
+  1100→            )}
+  1101→
+  1102→            {ingestSummary && (
+  1103→              <div className="p-4 rounded-xl border border-emerald-300 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-sm text-emerald-900 dark:text-emerald-200">
+  1104→                {ingestSummary}
+  1105→              </div>
+  1106→            )}
+  1107→
+  1108→            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 space-y-3">
+  1109→              <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+  1110→                Recent ingests
+  1111→              </div>
+  1112→              {recentIngests.length === 0 ? (
+  1113→                <div className="text-xs text-slate-500">No ingests run in this session yet.</div>
+  1114→              ) : (
+  1115→                <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
+  1116→                  {recentIngests.map((row) => (
+  1117→                    <div
+  1118→                      key={row.id}
+  1119→                      className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+  1120→                    >
+  1121→                      <div className="flex items-center gap-3 min-w-0">
+  1122→                        <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+  1123→                          {row.title}
+  1124→                        </span>
+  1125→                        <span className="font-mono text-slate-400 shrink-0">{row.time}</span>
+  1126→                        <span
+  1127→                          className={`font-mono px-1.5 py-0.5 rounded shrink-0 ${
+  1128→                            row.status === 'filed'
+  1129→                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+  1130→                              : 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+  1131→                          }`}
+  1132→                        >
+  1133→                          {row.status}
+  1134→                        </span>
+  1135→                      </div>
+  1136→                      {row.status === 'filed' && row.brainId && (
+  1137→                        <button
+  1138→                          type="button"
+  1139→                          onClick={() =>
+  1140→                            handleSelectBrainNote(row.brainId!, {
+  1141→                              ensureVisible: true,
+  1142→                              switchToBrainTab: true,
+  1143→                            })
+  1144→                          }
+  1145→                          className="text-indigo-600 dark:text-indigo-400 hover:underline shrink-0"
+  1146→                        >
+  1147→                          Open Brain note
+  1148→                        </button>
+  1149→                      )}
+  1150→                    </div>
+  1151→                  ))}
+  1152→                </div>
+  1153→              )}
+  1154→            </div>
+  1155→          </div>
+  1156→        )}
+  1157→      </div>
+  1158→    </div>
+  1159→  );
+  1160→}
+  1161→

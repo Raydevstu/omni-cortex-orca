@@ -1,0 +1,752 @@
+     1→'use client';
+     2→
+     3→import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+     4→import ReactMarkdown from 'react-markdown';
+     5→import {
+     6→  AlertTriangle,
+     7→  Bot,
+     8→  CheckCircle2,
+     9→  ChevronDown,
+    10→  CircleDot,
+    11→  Clock,
+    12→  Cpu,
+    13→  FileCode2,
+    14→  History,
+    15→  Loader2,
+    16→  Play,
+    17→  RotateCcw,
+    18→  ShieldCheck,
+    19→  Square,
+    20→  XCircle,
+    21→} from 'lucide-react';
+    22→import type {
+    23→  RunDetailView,
+    24→  RunPendingTool,
+    25→  RunStatus,
+    26→  RunSummaryView,
+    27→  RuntimeAgentOption,
+    28→} from '@/lib/types';
+    29→
+    30→interface RuntimeModuleProps {
+    31→  initialRunId: string | null;
+    32→  initialAgentId: string | null;
+    33→  onAddLog: (entry: { source: 'Router' | 'Librarian' | 'Agent' | 'Workflow' | 'Privacy' | 'RAG'; level: 'info' | 'success' | 'warn' | 'error'; message: string; detail?: string }) => void;
+    34→}
+    35→
+    36→const ACTIVE_STATUSES: RunStatus[] = ['planning', 'awaiting_plan', 'running', 'awaiting_tool'];
+    37→
+    38→const STATUS_STYLES: Record<RunStatus, string> = {
+    39→  planning: 'bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300',
+    40→  awaiting_plan: 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300',
+    41→  running: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
+    42→  awaiting_tool: 'bg-orange-100 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300',
+    43→  succeeded: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
+    44→  failed: 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300',
+    45→  cancelled: 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+    46→};
+    47→
+    48→const KIND_STYLES: Record<string, string> = {
+    49→  model: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300',
+    50→  tool: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-300',
+    51→  plan: 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300',
+    52→  judge: 'bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300',
+    53→  delegate: 'bg-pink-100 text-pink-700 dark:bg-pink-950/60 dark:text-pink-300',
+    54→  compact: 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+    55→};
+    56→
+    57→const DECISION_STYLES: Record<string, string> = {
+    58→  allow: 'text-emerald-600 dark:text-emerald-400',
+    59→  ask: 'text-amber-600 dark:text-amber-400',
+    60→  deny: 'text-red-600 dark:text-red-400',
+    61→};
+    62→
+    63→function StatusBadge({ status }: { status: RunStatus }) {
+    64→  const live = status === 'running' || status === 'planning';
+    65→  return (
+    66→    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold ${STATUS_STYLES[status] ?? STATUS_STYLES.cancelled}`}>
+    67→      {live && <Loader2 className="w-3 h-3 animate-spin" />}
+    68→      {status}
+    69→    </span>
+    70→  );
+    71→}
+    72→
+    73→function prettyJson(raw: string, max = 700): string {
+    74→  try {
+    75→    const parsed = JSON.parse(raw);
+    76→    const out = JSON.stringify(parsed, null, 1);
+    77→    return out.length > max ? `${out.slice(0, max)}...` : out;
+    78→  } catch {
+    79→    return raw.length > max ? `${raw.slice(0, max)}...` : raw;
+    80→  }
+    81→}
+    82→
+    83→function parsePending(stateJson: string): RunPendingTool | null {
+    84→  try {
+    85→    const st = JSON.parse(stateJson || '{}') as { pending?: RunPendingTool };
+    86→    return st.pending ?? null;
+    87→  } catch {
+    88→    return null;
+    89→  }
+    90→}
+    91→
+    92→export function RuntimeModule({ initialRunId, initialAgentId, onAddLog }: RuntimeModuleProps) {
+    93→  const [agents, setAgents] = useState<RuntimeAgentOption[]>([]);
+    94→  const [runs, setRuns] = useState<RunSummaryView[]>([]);
+    95→  const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId);
+    96→  const [detail, setDetail] = useState<RunDetailView | null>(null);
+    97→  const [planEdit, setPlanEdit] = useState('');
+    98→  const [task, setTask] = useState('');
+    99→  const [formAgentId, setFormAgentId] = useState<string>(initialAgentId ?? '');
+   100→  const [busy, setBusy] = useState<string | null>(null);
+   101→  const [error, setError] = useState<string | null>(null);
+   102→  const [undoInfo, setUndoInfo] = useState<string | null>(null);
+   103→  const [artifactVersion, setArtifactVersion] = useState<Record<string, number>>({});
+   104→  const bootstrapped = useRef(false);
+   105→
+   106→  // ---- Load agent catalog
+   107→  useEffect(() => {
+   108→    fetch('/api/agents')
+   109→      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+   110→      .then((j: { agents: RuntimeAgentOption[] }) => {
+   111→        setAgents(j.agents);
+   112→        setFormAgentId((cur) => cur || j.agents[0]?.id || '');
+   113→      })
+   114→      .catch((e) => setError(`Agents: ${(e as Error).message}`));
+   115→  }, []);
+   116→
+   117→  // ---- Load run list
+   118→  const refreshRuns = useCallback(() => {
+   119→    fetch('/api/runs')
+   120→      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+   121→      .then((j: { runs: RunSummaryView[] }) => setRuns(j.runs))
+   122→      .catch(() => {
+   123→        /* transient */
+   124→      });
+   125→  }, []);
+   126→
+   127→  useEffect(() => {
+   128→    refreshRuns();
+   129→  }, [refreshRuns]);
+   130→
+   131→  // ---- Select initial run when the list arrives
+   132→  useEffect(() => {
+   133→    if (bootstrapped.current) return;
+   134→    if (initialRunId || runs.length === 0) return;
+   135→    bootstrapped.current = true;
+   136→    setSelectedRunId((cur) => cur ?? runs[0].id);
+   137→  }, [initialRunId, runs]);
+   138→
+   139→  // ---- Load + poll selected run detail (1.5s while active, per blueprint)
+   140→  const fetchDetail = useCallback(async (runId: string) => {
+   141→    try {
+   142→      const r = await fetch(`/api/runs/${runId}`);
+   143→      if (!r.ok) return;
+   144→      const j = (await r.json()) as RunDetailView;
+   145→      setDetail(j);
+   146→    } catch {
+   147→      /* transient */
+   148→    }
+   149→  }, []);
+   150→
+   151→  useEffect(() => {
+   152→    setUndoInfo(null);
+   153→    setPlanEdit('');
+   154→    if (!selectedRunId) {
+   155→      setDetail(null);
+   156→      return;
+   157→    }
+   158→    fetchDetail(selectedRunId);
+   159→    const id = window.setInterval(() => {
+   160→      fetchDetail(selectedRunId);
+   161→    }, 1500);
+   162→    return () => window.clearInterval(id);
+   163→  }, [selectedRunId, fetchDetail]);
+   164→
+   165→  // Pause polling once terminal + refresh the list right away
+   166→  useEffect(() => {
+   167→    if (!detail) return;
+   168→    if (!ACTIVE_STATUSES.includes(detail.status)) refreshRuns();
+   169→  }, [detail?.status, detail?.id, refreshRuns, detail]);
+   170→
+   171→  const anyActive = useMemo(() => runs.some((r) => ACTIVE_STATUSES.includes(r.status)), [runs]);
+   172→
+   173→  // ---- Poll the run list a bit faster while anything is active
+   174→  useEffect(() => {
+   175→    const id = window.setInterval(refreshRuns, anyActive ? 3000 : 10_000);
+   176→    return () => window.clearInterval(id);
+   177→  }, [refreshRuns, anyActive]);
+   178→
+   179→  // ---- Start a run
+   180→  const handleStartRun = async () => {
+   181→    if (!formAgentId || !task.trim()) return;
+   182→    setBusy('start');
+   183→    setError(null);
+   184→    try {
+   185→      const r = await fetch('/api/runs', {
+   186→        method: 'POST',
+   187→        headers: { 'content-type': 'application/json' },
+   188→        body: JSON.stringify({ agentId: formAgentId, task: task.trim(), projectId: null }),
+   189→      });
+   190→      const j = (await r.json()) as { id?: string; error?: string };
+   191→      if (!r.ok || !j.id) throw new Error(j.error ?? `HTTP ${r.status}`);
+   192→      const agentName = agents.find((a) => a.id === formAgentId)?.name ?? formAgentId;
+   193→      onAddLog({
+   194→        source: 'Agent',
+   195→        level: 'info',
+   196→        message: `Started durable run ${j.id.slice(0, 8)} (${agentName})`,
+   197→        detail: 'Status planning/running — trace in Runtime Console',
+   198→      });
+   199→      setTask('');
+   200→      setSelectedRunId(j.id);
+   201→      refreshRuns();
+   202→    } catch (e) {
+   203→      setError((e as Error).message);
+   204→    } finally {
+   205→      setBusy(null);
+   206→    }
+   207→  };
+   208→
+   209→  // ---- Run actions
+   210→  const postAction = async (runId: string, body: Record<string, unknown>, label: string) => {
+   211→    setBusy(label);
+   212→    setError(null);
+   213→    try {
+   214→      const r = await fetch(`/api/runs/${runId}/action`, {
+   215→        method: 'POST',
+   216→        headers: { 'content-type': 'application/json' },
+   217→        body: JSON.stringify(body),
+   218→      });
+   219→      const j = (await r.json()) as Record<string, unknown>;
+   220→      if (!r.ok) throw new Error(String(j.error ?? `HTTP ${r.status}`));
+   221→      return j;
+   222→    } catch (e) {
+   223→      setError((e as Error).message);
+   224→      return null;
+   225→    } finally {
+   226→      setBusy(null);
+   227→    }
+   228→  };
+   229→
+   230→  const handlePlanDecision = async (approve: boolean) => {
+   231→    if (!detail) return;
+   232→    const j = await postAction(detail.id, {
+   233→      type: 'plan',
+   234→      approve,
+   235→      ...(approve && planEdit.trim() && planEdit.trim() !== detail.plan ? { editedPlan: planEdit.trim() } : {}),
+   236→    }, 'plan');
+   237→    if (j) {
+   238→      onAddLog({
+   239→        source: 'Agent',
+   240→        level: approve ? 'success' : 'warn',
+   241→        message: `Plan ${approve ? 'approved' : 'rejected'} for run ${detail.id.slice(0, 8)}`,
+   242→        detail: approve ? 'Run resumed from approved plan' : 'Run cancelled',
+   243→      });
+   244→    }
+   245→  };
+   246→
+   247→  const handleToolDecision = async (approve: boolean) => {
+   248→    if (!detail) return;
+   249→    const j = await postAction(detail.id, { type: 'tool', approve }, 'tool');
+   250→    if (j) {
+   251→      onAddLog({
+   252→        source: 'Agent',
+   253→        level: approve ? 'success' : 'warn',
+   254→        message: `Tool call ${approve ? 'approved' : 'denied'} on run ${detail.id.slice(0, 8)}`,
+   255→        detail: 'Gate re-checked server-side before execution',
+   256→      });
+   257→    }
+   258→  };
+   259→
+   260→  const handleUndo = async () => {
+   261→    if (!detail) return;
+   262→    setBusy('undo');
+   263→    setError(null);
+   264→    try {
+   265→      const r = await fetch(`/api/runs/${detail.id}/action`, {
+   266→        method: 'POST',
+   267→        headers: { 'content-type': 'application/json' },
+   268→        body: JSON.stringify({ type: 'undo' }),
+   269→      });
+   270→      const j = (await r.json()) as { restored?: string[]; error?: string };
+   271→      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+   272→      setUndoInfo(j.restored?.length ? `Restored: ${j.restored.join(', ')}` : 'Nothing to restore');
+   273→      onAddLog({
+   274→        source: 'Agent',
+   275→        level: 'success',
+   276→        message: `Undo applied on run ${detail.id.slice(0, 8)}`,
+   277→        detail: j.restored?.length ? `Restored ${j.restored.length} checkpoint(s)` : 'No open checkpoints',
+   278→      });
+   279→    } catch (e) {
+   280→      setError((e as Error).message);
+   281→    } finally {
+   282→      setBusy(null);
+   283→    }
+   284→  };
+   285→
+   286→  const handleCancel = async () => {
+   287→    if (!detail) return;
+   288→    const j = await postAction(detail.id, { type: 'cancel' }, 'cancel');
+   289→    if (j) {
+   290→      onAddLog({ source: 'Agent', level: 'warn', message: `Run ${detail.id.slice(0, 8)} cancelled by operator` });
+   291→    }
+   292→  };
+   293→
+   294→  const selectedAgent = agents.find((a) => a.id === (detail?.agentId ?? formAgentId));
+   295→  const formAgent = agents.find((a) => a.id === formAgentId) ?? null;
+   296→  const pending = detail ? parsePending(detail.stateJson) : null;
+   297→  const artifactGroups = useMemo(() => {
+   298→    if (!detail) return [] as { key: string; title: string; kind: string; versions: RunDetailView['artifacts'] }[];
+   299→    const byKey = new Map<string, RunDetailView['artifacts']>();
+   300→    for (const a of detail.artifacts) {
+   301→      const list = byKey.get(a.key) ?? [];
+   302→      list.push(a);
+   303→      byKey.set(a.key, list);
+   304→    }
+   305→    return [...byKey.entries()].map(([key, versions]) => ({
+   306→      key,
+   307→      title: versions[0].title,
+   308→      kind: versions[0].kind,
+   309→      versions: [...versions].sort((a, b) => b.version - a.version),
+   310→    }));
+   311→  }, [detail]);
+   312→
+   313→  const openCheckpoints = detail?.checkpoints.filter((c) => !c.restoredAt).length ?? 0;
+   314→
+   315→  return (
+   316→    <div className="h-full overflow-y-auto">
+   317→      <div className="max-w-6xl mx-auto p-4 md:p-6 space-y-4">
+   318→        {/* Header */}
+   319→        <div className="flex items-start justify-between gap-4 flex-wrap">
+   320→          <div>
+   321→            <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
+   322→              <Cpu className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+   323→              Runtime Console
+   324→            </h1>
+   325→            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-xl">
+   326→              Durable agent runs: plan approval, permission-gated tool calls, delegation, judge, versioned artifacts and undo —
+   327→              all steps persisted in SQLite and resumable across restarts.
+   328→            </p>
+   329→          </div>
+   330→          {anyActive && (
+   331→            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+   332→              <CircleDot className="w-3.5 h-3.5 animate-pulse" />
+   333→              live polling 1.5s
+   334→            </span>
+   335→          )}
+   336→        </div>
+   337→
+   338→        {error && (
+   339→          <div className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
+   340→            <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+   341→            <span>{error}</span>
+   342→          </div>
+   343→        )}
+   344→
+   345→        <div className="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-4 items-start">
+   346→          {/* Left: start form + run list */}
+   347→          <div className="space-y-4 min-w-0">
+   348→            <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+   349→              <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">Start a Run</div>
+   350→              <div>
+   351→                <label htmlFor="runtime-agent" className="text-[11px] font-medium text-slate-500 block mb-1">
+   352→                  Agent (server-side definitions)
+   353→                </label>
+   354→                <select
+   355→                  id="runtime-agent"
+   356→                  value={formAgentId}
+   357→                  onChange={(e) => setFormAgentId(e.target.value)}
+   358→                  className="w-full text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+   359→                >
+   360→                  {agents.length === 0 && <option value="">loading...</option>}
+   361→                  {agents.map((a) => (
+   362→                    <option key={a.id} value={a.id}>
+   363→                      {a.name} ({a.id}){a.requirePlanApproval ? ' · plan approval' : ''}
+   364→                    </option>
+   365→                  ))}
+   366→                </select>
+   367→              </div>
+   368→              {formAgentId && formAgent && (
+   369→                <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+   370→                  <div className="flex flex-wrap gap-1">
+   371→                    {formAgent.tools.map((t) => (
+   372→                      <span key={t} className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]">
+   373→                        {t}
+   374→                      </span>
+   375→                    ))}
+   376→                  </div>
+   377→                  <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+   378→                    <span>fs: {formAgent.permissions.fs}</span>
+   379→                    <span>shell: {formAgent.permissions.shell}</span>
+   380→                    <span>
+   381→                      budget: {formAgent.budget.maxTokensPerRun.toLocaleString()} tok · $
+   382→                      {formAgent.budget.maxCostUsd.toFixed(2)}
+   383→                    </span>
+   384→                  </div>
+   385→                </div>
+   386→              )}
+   387→              <div>
+   388→                <label htmlFor="runtime-task" className="text-[11px] font-medium text-slate-500 block mb-1">
+   389→                  Task
+   390→                </label>
+   391→                <textarea
+   392→                  id="runtime-task"
+   393→                  value={task}
+   394→                  onChange={(e) => setTask(e.target.value)}
+   395→                  rows={3}
+   396→                  placeholder='e.g. "Research what the runtime stores about the permission gate and save a summary artifact."'
+   397→                  className="w-full text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 resize-y"
+   398→                />
+   399→              </div>
+   400→              <button
+   401→                type="button"
+   402→                onClick={handleStartRun}
+   403→                disabled={busy === 'start' || !formAgentId || !task.trim()}
+   404→                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+   405→              >
+   406→                {busy === 'start' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+   407→                Start Run
+   408→              </button>
+   409→            </section>
+   410→
+   411→            <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+   412→              <div className="flex items-center justify-between mb-2">
+   413→                <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">Recent Runs</div>
+   414→                <button type="button" onClick={refreshRuns} className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline">
+   415→                  refresh
+   416→                </button>
+   417→              </div>
+   418→              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+   419→                {runs.length === 0 && (
+   420→                  <div className="text-[11px] text-slate-400 py-3 text-center">No runs yet — start one above.</div>
+   421→                )}
+   422→                {runs.map((r) => (
+   423→                  <button
+   424→                    key={r.id}
+   425→                    type="button"
+   426→                    onClick={() => setSelectedRunId(r.id)}
+   427→                    className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
+   428→                      selectedRunId === r.id
+   429→                        ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40'
+   430→                        : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/60'
+   431→                    }`}
+   432→                  >
+   433→                    <div className="flex items-center justify-between gap-2">
+   434→                      <span className="font-mono text-[10px] text-slate-400 truncate">{r.id.slice(0, 10)}</span>
+   435→                      <StatusBadge status={r.status} />
+   436→                    </div>
+   437→                    <div className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate mt-0.5">
+   438→                      {r.agentId}
+   439→                      {r.depth > 0 && <span className="text-slate-400"> · depth {r.depth}</span>}
+   440→                    </div>
+   441→                    <div className="text-[11px] text-slate-500 truncate">{r.task}</div>
+   442→                  </button>
+   443→                ))}
+   444→              </div>
+   445→            </section>
+   446→          </div>
+   447→
+   448→          {/* Right: run detail */}
+   449→          <div className="space-y-4 min-w-0">
+   450→            {!detail && (
+   451→              <section className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-xs text-slate-400">
+   452→                Select or start a run to see its trace, approvals, artifacts and undo history.
+   453→              </section>
+   454→            )}
+   455→
+   456→            {detail && (
+   457→              <>
+   458→                {/* Run header */}
+   459→                <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2">
+   460→                  <div className="flex items-center justify-between gap-2 flex-wrap">
+   461→                    <div className="flex items-center gap-2 min-w-0">
+   462→                      <Bot className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+   463→                      <span className="text-sm font-semibold truncate">
+   464→                        {selectedAgent?.name ?? detail.agentId}
+   465→                      </span>
+   466→                      <span className="font-mono text-[10px] text-slate-400">{detail.id.slice(0, 12)}</span>
+   467→                      {detail.parentRunId && (
+   468→                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-pink-100 text-pink-700 dark:bg-pink-950/60 dark:text-pink-300">
+   469→                          child · depth {detail.depth}
+   470→                        </span>
+   471→                      )}
+   472→                    </div>
+   473→                    <div className="flex items-center gap-2">
+   474→                      <StatusBadge status={detail.status} />
+   475→                      {ACTIVE_STATUSES.includes(detail.status) && (
+   476→                        <button
+   477→                          type="button"
+   478→                          onClick={handleCancel}
+   479→                          disabled={busy === 'cancel'}
+   480→                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+   481→                        >
+   482→                          <Square className="w-3 h-3" />
+   483→                          Cancel
+   484→                        </button>
+   485→                      )}
+   486→                    </div>
+   487→                  </div>
+   488→                  <p className="text-xs text-slate-600 dark:text-slate-300">{detail.task}</p>
+   489→                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500 font-mono tabular-nums">
+   490→                    <span className="inline-flex items-center gap-1">
+   491→                      <Clock className="w-3 h-3" /> {new Date(detail.createdAt).toLocaleTimeString()}
+   492→                    </span>
+   493→                    <span>{detail.tokensUsed.toLocaleString()} tok</span>
+   494→                    <span>${detail.costUsd.toFixed(4)}</span>
+   495→                    <span>{detail.steps.length} steps</span>
+   496→                  </div>
+   497→                  {detail.error && (
+   498→                    <div className="text-xs text-red-600 dark:text-red-400 font-mono bg-red-50 dark:bg-red-950/40 rounded-md px-2.5 py-1.5">
+   499→                      {detail.error}
+   500→                    </div>
+   501→                  )}
+   502→                </section>
+   503→
+   504→                {/* Plan approval card */}
+   505→                {detail.status === 'awaiting_plan' && (
+   506→                  <section className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 space-y-3">
+   507→                    <div className="flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
+   508→                      <ShieldCheck className="w-4 h-4" />
+   509→                      Plan Approval Required
+   510→                    </div>
+   511→                    <textarea
+   512→                      value={planEdit || detail.plan || ''}
+   513→                      onChange={(e) => setPlanEdit(e.target.value)}
+   514→                      rows={6}
+   515→                      className="w-full text-xs font-mono rounded-lg border border-amber-200 dark:border-amber-900 bg-white dark:bg-slate-950 px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-amber-500/40 resize-y"
+   516→                    />
+   517→                    <div className="flex gap-2">
+   518→                      <button
+   519→                        type="button"
+   520→                        onClick={() => handlePlanDecision(true)}
+   521→                        disabled={busy === 'plan'}
+   522→                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50"
+   523→                      >
+   524→                        {busy === 'plan' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+   525→                        Approve &amp; Run
+   526→                      </button>
+   527→                      <button
+   528→                        type="button"
+   529→                        onClick={() => handlePlanDecision(false)}
+   530→                        disabled={busy === 'plan'}
+   531→                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+   532→                      >
+   533→                        <XCircle className="w-3.5 h-3.5" />
+   534→                        Reject
+   535→                      </button>
+   536→                      <span className="text-[11px] text-amber-700/80 dark:text-amber-300/80 self-center">
+   537→                        You can edit the plan before approving.
+   538→                      </span>
+   539→                    </div>
+   540→                  </section>
+   541→                )}
+   542→
+   543→                {/* Tool approval card */}
+   544→                {detail.status === 'awaiting_tool' && pending && (
+   545→                  <section className="rounded-xl border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/30 p-4 space-y-3">
+   546→                    <div className="flex items-center gap-2 text-xs font-semibold text-orange-700 dark:text-orange-300">
+   547→                      <ShieldCheck className="w-4 h-4" />
+   548→                      Tool Approval Required
+   549→                    </div>
+   550→                    <div className="text-xs">
+   551→                      <span className="font-mono font-semibold">{pending.tool}</span>
+   552→                      <span className="text-slate-500"> wants to run with args:</span>
+   553→                    </div>
+   554→                    <pre className="text-[11px] font-mono bg-white dark:bg-slate-950 border border-orange-200 dark:border-orange-900 rounded-lg px-2.5 py-2 overflow-x-auto whitespace-pre-wrap">
+   555→                      {JSON.stringify(pending.args, null, 1)}
+   556→                    </pre>
+   557→                    <div className="flex gap-2">
+   558→                      <button
+   559→                        type="button"
+   560→                        onClick={() => handleToolDecision(true)}
+   561→                        disabled={busy === 'tool'}
+   562→                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50"
+   563→                      >
+   564→                        {busy === 'tool' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+   565→                        Approve
+   566→                      </button>
+   567→                      <button
+   568→                        type="button"
+   569→                        onClick={() => handleToolDecision(false)}
+   570→                        disabled={busy === 'tool'}
+   571→                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+   572→                      >
+   573→                        <XCircle className="w-3.5 h-3.5" />
+   574→                        Deny
+   575→                      </button>
+   576→                    </div>
+   577→                  </section>
+   578→                )}
+   579→
+   580→                {/* Result */}
+   581→                {detail.status === 'succeeded' && detail.result && (
+   582→                  <section className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/20 p-4 space-y-2">
+   583→                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+   584→                      <CheckCircle2 className="w-4 h-4" />
+   585→                      Final Result
+   586→                    </div>
+   587→                    <div className="text-xs prose prose-xs dark:prose-invert max-w-none">
+   588→                      <ReactMarkdown>{detail.result}</ReactMarkdown>
+   589→                    </div>
+   590→                  </section>
+   591→                )}
+   592→
+   593→                {/* Artifacts */}
+   594→                {artifactGroups.length > 0 && (
+   595→                  <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+   596→                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+   597→                      <FileCode2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+   598→                      Artifacts ({detail.artifacts.length} versions total)
+   599→                    </div>
+   600→                    {artifactGroups.map((g) => {
+   601→                      const chosen = g.versions.find((v) => v.version === (artifactVersion[g.key] ?? g.versions[0].version)) ?? g.versions[0];
+   602→                      return (
+   603→                        <div key={g.key} className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+   604→                          <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950 flex items-center justify-between gap-2 flex-wrap">
+   605→                            <div className="text-xs font-medium truncate">
+   606→                              {g.title}
+   607→                              <span className="ml-2 font-mono text-[10px] text-slate-400">{g.key}</span>
+   608→                            </div>
+   609→                            <div className="flex items-center gap-2">
+   610→                              <label className="sr-only" htmlFor={`ver-${g.key}`}>
+   611→                                Artifact version
+   612→                              </label>
+   613→                              <select
+   614→                                id={`ver-${g.key}`}
+   615→                                value={chosen.version}
+   616→                                onChange={(e) =>
+   617→                                  setArtifactVersion((prev) => ({ ...prev, [g.key]: Number(e.target.value) }))
+   618→                                }
+   619→                                className="text-[11px] rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-1"
+   620→                              >
+   621→                                {g.versions.map((v) => (
+   622→                                  <option key={v.id} value={v.version}>
+   623→                                    v{v.version}
+   624→                                  </option>
+   625→                                ))}
+   626→                              </select>
+   627→                              <span className="text-[10px] text-slate-400 font-mono">{g.kind}</span>
+   628→                            </div>
+   629→                          </div>
+   630→                          <div className="px-3 py-2 max-h-64 overflow-y-auto">
+   631→                            {chosen.kind === 'markdown' ? (
+   632→                              <div className="text-xs prose prose-xs dark:prose-invert max-w-none">
+   633→                                <ReactMarkdown>{chosen.content}</ReactMarkdown>
+   634→                              </div>
+   635→                            ) : (
+   636→                              <pre className="text-[11px] font-mono whitespace-pre-wrap">{chosen.content}</pre>
+   637→                            )}
+   638→                          </div>
+   639→                        </div>
+   640→                      );
+   641→                    })}
+   642→                  </section>
+   643→                )}
+   644→
+   645→                {/* Checkpoints + undo */}
+   646→                <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2">
+   647→                  <div className="flex items-center justify-between gap-2 flex-wrap">
+   648→                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+   649→                      <History className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+   650→                      Checkpoints ({openCheckpoints} open / {detail.checkpoints.length} total)
+   651→                    </div>
+   652→                    <button
+   653→                      type="button"
+   654→                      onClick={handleUndo}
+   655→                      disabled={busy === 'undo' || detail.checkpoints.length === 0}
+   656→                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-indigo-300 dark:border-indigo-700 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-40 disabled:cursor-not-allowed"
+   657→                    >
+   658→                      {busy === 'undo' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+   659→                      Undo Run
+   660→                    </button>
+   661→                  </div>
+   662→                  {undoInfo && (
+   663→                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono">{undoInfo}</div>
+   664→                  )}
+   665→                  {detail.checkpoints.length === 0 && (
+   666→                    <div className="text-[11px] text-slate-400">
+   667→                      No checkpoints yet. Write tools (brain.update) snapshot their target before executing.
+   668→                    </div>
+   669→                  )}
+   670→                  <div className="space-y-1">
+   671→                    {detail.checkpoints.map((c) => (
+   672→                      <div key={c.id} className="flex items-center justify-between gap-2 text-[11px] font-mono">
+   673→                        <span className="text-slate-500">
+   674→                          step {c.stepIdx} · {c.tool} → {c.targetId}
+   675→                        </span>
+   676→                        {c.restoredAt ? (
+   677→                          <span className="text-emerald-600 dark:text-emerald-400">restored</span>
+   678→                        ) : (
+   679→                          <span className="text-amber-600 dark:text-amber-400">open</span>
+   680→                        )}
+   681→                      </div>
+   682→                    ))}
+   683→                  </div>
+   684→                </section>
+   685→
+   686→                {/* Steps trace */}
+   687→                <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2">
+   688→                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+   689→                    <CircleDot className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+   690→                    Execution Trace ({detail.steps.length} steps)
+   691→                  </div>
+   692→                  <div className="space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
+   693→                    {detail.steps.map((s) => (
+   694→                      <details key={s.id} className="rounded-lg border border-slate-200 dark:border-slate-800 group">
+   695→                        <summary className="px-2.5 py-2 flex items-center gap-2 cursor-pointer select-none text-[11px] list-none [&::-webkit-details-marker]:hidden">
+   696→                          <ChevronDown className="w-3 h-3 text-slate-400 transition-transform group-open:rotate-180" />
+   697→                          <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold ${KIND_STYLES[s.kind] ?? KIND_STYLES.compact}`}>
+   698→                            {s.kind}
+   699→                          </span>
+   700→                          {s.name && <span className="font-mono text-slate-600 dark:text-slate-300 truncate max-w-[180px]">{s.name}</span>}
+   701→                          {s.decision && (
+   702→                            <span className={`font-semibold ${DECISION_STYLES[s.decision] ?? ''}`}>{s.decision}</span>
+   703→                          )}
+   704→                          <span className="ml-auto flex items-center gap-2.5 text-slate-400 font-mono tabular-nums shrink-0">
+   705→                            <span>{s.tokens.toLocaleString()} tok</span>
+   706→                            <span>${s.costUsd.toFixed(4)}</span>
+   707→                            {s.latencyMs > 0 && <span>{(s.latencyMs / 1000).toFixed(1)}s</span>}
+   708→                          </span>
+   709→                        </summary>
+   710→                        <div className="px-2.5 pb-2 space-y-1.5">
+   711→                          {s.kind === 'plan' && (
+   712→                            <pre className="text-[11px] font-mono whitespace-pre-wrap bg-slate-50 dark:bg-slate-950 rounded-md px-2 py-1.5 max-h-40 overflow-y-auto">
+   713→                              {s.outputJson}
+   714→                            </pre>
+   715→                          )}
+   716→                          {s.kind !== 'plan' && (
+   717→                            <>
+   718→                              {s.inputJson !== 'null' && (
+   719→                                <div>
+   720→                                  <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide">input</div>
+   721→                                  <pre className="text-[11px] font-mono whitespace-pre-wrap bg-slate-50 dark:bg-slate-950 rounded-md px-2 py-1.5 max-h-32 overflow-y-auto">
+   722→                                    {prettyJson(s.inputJson, 400)}
+   723→                                  </pre>
+   724→                                </div>
+   725→                              )}
+   726→                              <div>
+   727→                                <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wide">output</div>
+   728→                                <pre className="text-[11px] font-mono whitespace-pre-wrap bg-slate-50 dark:bg-slate-950 rounded-md px-2 py-1.5 max-h-48 overflow-y-auto">
+   729→                                  {prettyJson(s.outputJson, 900)}
+   730→                                </pre>
+   731→                              </div>
+   732→                            </>
+   733→                          )}
+   734→                        </div>
+   735→                      </details>
+   736→                    ))}
+   737→                    {detail.steps.length === 0 && (
+   738→                      <div className="text-[11px] text-slate-400 py-2">
+   739→                        {ACTIVE_STATUSES.includes(detail.status) ? 'Waiting for first step...' : 'No steps recorded.'}
+   740→                      </div>
+   741→                    )}
+   742→                  </div>
+   743→                </section>
+   744→              </>
+   745→            )}
+   746→          </div>
+   747→        </div>
+   748→      </div>
+   749→    </div>
+   750→  );
+   751→}
+   752→

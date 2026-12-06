@@ -1,0 +1,602 @@
+     1→     1→'use client';
+     2→     2→
+     3→     3→import React, { useEffect, useMemo, useRef, useState } from 'react';
+     4→     4→import dynamic from 'next/dynamic';
+     5→     5→import Markdown from 'react-markdown';
+     6→     6→import {
+     7→     7→  BookOpen,
+     8→     8→  Brain,
+     9→     9→  FilePlus2,
+    10→    10→  GitBranch,
+    11→    11→  Inbox,
+    12→    12→  Loader2,
+    13→    13→  Pin,
+    14→    14→  Search,
+    15→    15→  ShieldCheck,
+    16→    16→  Sparkles,
+    17→    17→  ZoomIn,
+    18→    18→  ZoomOut,
+    19→    19→} from 'lucide-react';
+    20→    20→import { redactSecretsInText } from '@/lib/privacy-redactor';
+    21→    21→import type {
+    22→    22→  BrainFolder,
+    23→    23→  BrainItem,
+    24→    24→  CortexState,
+    25→    25→  GraphEdge,
+    26→    26→  GraphNode,
+    27→    27→  GraphNodeType,
+    28→    28→  InspectorTarget,
+    29→    29→  KnowledgeTab,
+    30→    30→  RunLogEntry,
+    31→    31→  WikiPage,
+    32→    32→} from '@/lib/types';
+    33→    33→import { mapLibrarianResultToKnowledge } from './knowledge/ingestMapping';
+    34→    34→
+    35→    35→interface KnowledgeModuleProps {
+    36→    36→  state: CortexState;
+    37→    37→  activeTab: KnowledgeTab;
+    38→    38→  onTabChange: (tab: KnowledgeTab) => void;
+    39→    39→  selectedBrainId: string;
+    40→    40→  onSelectBrain: (id: string) => void;
+    41→    41→  selectedWikiId: string;
+    42→    42→  onSelectWiki: (id: string) => void;
+    43→    43→  onAddBrainItem: (item: BrainItem) => void;
+    44→    44→  onUpdateBrainItem: (id: string, patch: Partial<BrainItem>) => void;
+    45→    45→  onUpsertWikiPage: (page: WikiPage) => void;
+    46→    46→  onMergeGraph: (nodes: GraphNode[], edges: GraphEdge[]) => void;
+    47→    47→  onAddLog: (entry: Omit<RunLogEntry, 'id' | 'timestamp'>) => void;
+    48→    48→  onInspect: (target: InspectorTarget) => void;
+    49→    49→}
+    50→    50→
+    51→    51→const NODE_COLORS: Record<GraphNodeType, string> = {
+    52→    52→  Project: '#6366f1',
+    53→    53→  Document: '#10b981',
+    54→    54→  Agent: '#f59e0b',
+    55→    55→  Concept: '#0ea5e9',
+    56→    56→  Model: '#ec4899',
+    57→    57→  Workflow: '#f97316',
+    58→    58→  Prompt: '#8b5cf6',
+    59→    59→  Person: '#14b8a6',
+    60→    60→};
+    61→    61→
+    62→    62→const NODE_TYPES = Object.keys(NODE_COLORS) as GraphNodeType[];
+    63→    63→const FOLDERS: BrainFolder[] = ['Memories', 'Ideas', 'Notes', 'Goals', 'Tasks', 'People', 'Bookmarks', 'Journal'];
+    64→    64→const GRAPH_BASE_WIDTH = 760;
+    65→    65→const GRAPH_BASE_HEIGHT = 450;
+    66→    66→
+    67→    67→const Graph3D = dynamic(() => import('./knowledge/Graph3D').then((m) => m.Graph3D), {
+    68→    68→  ssr: false,
+    69→    69→  loading: () => (
+    70→    70→    <div className="w-full h-full min-h-[440px] flex items-center justify-center text-xs text-slate-500">
+    71→    71→      Loading 3D graph view...
+    72→    72→    </div>
+    73→    73→  ),
+    74→    74→});
+    75→    75→
+    76→    76→interface RecentIngestEntry {
+    77→    77→  id: string;
+    78→    78→  title: string;
+    79→    79→  time: string;
+    80→    80→  status: 'filed' | 'failed';
+    81→    81→  brainId?: string;
+    82→    82→}
+    83→    83→
+    84→    84→function matchesBrainFilter(item: BrainItem, search: string, folder: string): boolean {
+    85→    85→  if (folder !== 'ALL' && item.folder !== folder) return false;
+    86→    86→  const q = search.trim().toLowerCase();
+    87→    87→  if (!q) return true;
+    88→    88→  return `${item.title} ${item.content} ${item.tags.join(' ')}`.toLowerCase().includes(q);
+    89→    89→}
+    90→    90→
+    91→    91→export function KnowledgeModule({
+    92→    92→  state,
+    93→    93→  activeTab,
+    94→    94→  onTabChange,
+    95→    95→  selectedBrainId,
+    96→    96→  onSelectBrain,
+    97→    97→  selectedWikiId,
+    98→    98→  onSelectWiki,
+    99→    99→  onAddBrainItem,
+   100→   100→  onUpdateBrainItem,
+   101→   101→  onUpsertWikiPage,
+   102→   102→  onMergeGraph,
+   103→   103→  onAddLog,
+   104→   104→  onInspect,
+   105→   105→}: KnowledgeModuleProps) {
+   106→   106→  const [brainSearch, setBrainSearch] = useState('');
+   107→   107→  const [folderFilter, setFolderFilter] = useState<string>('ALL');
+   108→   108→  const [editingBrain, setEditingBrain] = useState(false);
+   109→   109→  const [draftTitle, setDraftTitle] = useState('');
+   110→   110→  const [draftContent, setDraftContent] = useState('');
+   111→   111→
+   112→   112→  // Wiki controls
+   113→   113→  const [wikiSearch, setWikiSearch] = useState('');
+   114→   114→
+   115→   115→  // Graph controls
+   116→   116→  const [graphFilter, setGraphFilter] = useState<string>('ALL');
+   117→   117→  const [graphViewMode, setGraphViewMode] = useState<'2d' | '3d'>('2d');
+   118→   118→  const [graphZoom, setGraphZoom] = useState(1);
+   119→   119→  const [graphPan, setGraphPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+   120→   120→  const [isPanning, setIsPanning] = useState(false);
+   121→   121→  const [activeNodeId, setActiveNodeId] = useState<string>('node-cortex');
+   122→   122→  const svgRef = useRef<SVGSVGElement>(null);
+   123→   123→  const panStartRef = useRef<{
+   124→   124→    clientX: number;
+   125→   125→    clientY: number;
+   126→   126→    panX: number;
+   127→   127→    panY: number;
+   128→   128→  } | null>(null);
+   129→   129→
+   130→   130→  // Librarian Inbox state
+   131→   131→  const [inboxTitle, setInboxTitle] = useState('');
+   132→   132→  const [inboxProjectId, setInboxProjectId] = useState<string>('');
+   133→   133→  const [inboxText, setInboxText] = useState('');
+   134→   134→  const [ingesting, setIngesting] = useState(false);
+   135→   135→  const [ingestSummary, setIngestSummary] = useState<string | null>(null);
+   136→   136→  const [ingestError, setIngestError] = useState<string | null>(null);
+   137→   137→  const [recentIngests, setRecentIngests] = useState<RecentIngestEntry[]>([]);
+   138→   138→
+   139→   139→  const filteredBrain = useMemo(
+   140→   140→    () => state.brainItems.filter((item) => matchesBrainFilter(item, brainSearch, folderFilter)),
+   141→   141→    [state.brainItems, brainSearch, folderFilter]
+   142→   142→  );
+   143→   143→
+   144→   144→  const activeBrain =
+   145→   145→    filteredBrain.find((b) => b.id === selectedBrainId) ?? filteredBrain[0] ?? null;
+   146→   146→
+   147→   147→  const prevActiveBrainIdRef = useRef<string | null>(activeBrain?.id ?? null);
+   148→   148→  const justCreatedNoteIdRef = useRef<string | null>(null);
+   149→   149→  useEffect(() => {
+   150→   150→    const currentId = activeBrain?.id ?? null;
+   151→   151→    if (prevActiveBrainIdRef.current !== currentId) {
+   152→   152→      prevActiveBrainIdRef.current = currentId;
+   153→   153→      if (currentId && justCreatedNoteIdRef.current === currentId) {
+   154→   154→        justCreatedNoteIdRef.current = null;
+   155→   155→        return;
+   156→   156→      }
+   157→   157→      justCreatedNoteIdRef.current = null;
+   158→   158→      if (editingBrain) {
+   159→   159→        const raf = requestAnimationFrame(() => setEditingBrain(false));
+   160→   160→        return () => cancelAnimationFrame(raf);
+   161→   161→      }
+   162→   162→    }
+   163→   163→  }, [activeBrain?.id, editingBrain]);
+   164→   164→
+   165→   165→  const brainById = useMemo(
+   166→   166→    () => new Map(state.brainItems.map((item) => [item.id, item])),
+   167→   167→    [state.brainItems]
+   168→   168→  );
+   169→   169→
+   170→   170→  const filteredWiki = useMemo(() => {
+   171→   171→    const q = wikiSearch.trim().toLowerCase();
+   172→   172→    if (!q) return state.wikiPages;
+   173→   173→    return state.wikiPages.filter((page) =>
+   174→   174→      `${page.title} ${page.category} ${page.summary}`.toLowerCase().includes(q)
+   175→   175→    );
+   176→   176→  }, [state.wikiPages, wikiSearch]);
+   177→   177→
+   178→   178→  const activeWiki =
+   179→   179→    filteredWiki.find((w) => w.id === selectedWikiId) ?? filteredWiki[0] ?? null;
+   180→   180→
+   181→   181→  const nodeById = useMemo(
+   182→   182→    () => new Map(state.graphNodes.map((n) => [n.id, n])),
+   183→   183→    [state.graphNodes]
+   184→   184→  );
+   185→   185→
+   186→   186→  const effectiveActiveNodeId = activeNodeId && nodeById.has(activeNodeId) ? activeNodeId : null;
+   187→   187→
+   188→   188→  const privacyPreview = useMemo(() => redactSecretsInText(inboxText), [inboxText]);
+   189→   189→
+   190→   190→  const handleStartEditBrain = () => {
+   191→   191→    if (!activeBrain) return;
+   192→   192→    setDraftTitle(activeBrain.title);
+   193→   193→    setDraftContent(activeBrain.content);
+   194→   194→    setEditingBrain(true);
+   195→   195→  };
+   196→   196→
+   197→   197→  const handleSaveBrainEdit = () => {
+   198→   198→    if (!activeBrain) return;
+   199→   199→    const safe = state.settings.redactSecretsOnIngest ? redactSecretsInText(draftContent).text : draftContent;
+   200→   200→    onUpdateBrainItem(activeBrain.id, {
+   201→   201→      title: draftTitle.trim() || activeBrain.title,
+   202→   202→      content: safe,
+   203→   203→      updatedAt: new Date().toISOString(),
+   204→   204→    });
+   205→   205→    setEditingBrain(false);
+   206→   206→    onAddLog({
+   207→   207→      source: 'Librarian',
+   208→   208→      level: 'info',
+   209→   209→      message: `Updated Brain note "${draftTitle.trim() || activeBrain.title}"`,
+   210→   210→    });
+   211→   211→  };
+   212→   212→
+   213→   213→  const confirmDiscardBrainEdits = (): boolean => {
+   214→   214→    if (!editingBrain) return true;
+   215→   215→    return window.confirm('Discard unsaved edits to the current note?');
+   216→   216→  };
+   217→   217→
+   218→   218→  const handleTabClick = (nextTab: KnowledgeTab) => {
+   219→   219→    if (nextTab === activeTab) return;
+   220→   220→    if (activeTab === 'brain' && editingBrain) {
+   221→   221→      if (!confirmDiscardBrainEdits()) {
+   222→   222→        return;
+   223→   223→      }
+   224→   224→      setEditingBrain(false);
+   225→   225→    }
+   226→   226→    onTabChange(nextTab);
+   227→   227→  };
+   228→   228→
+   229→   229→  const handleBrainSearchChange = (nextSearch: string) => {
+   230→   230→    if (editingBrain && activeBrain && !matchesBrainFilter(activeBrain, nextSearch, folderFilter)) {
+   231→   231→      if (!confirmDiscardBrainEdits()) {
+   232→   232→        return;
+   233→   233→      }
+   234→   234→      setEditingBrain(false);
+   235→   235→    }
+   236→   236→    setBrainSearch(nextSearch);
+   237→   237→  };
+   238→   238→
+   239→   239→  const handleFolderFilterChange = (nextFolder: string) => {
+   240→   240→    if (editingBrain && activeBrain && !matchesBrainFilter(activeBrain, brainSearch, nextFolder)) {
+   241→   241→      if (!confirmDiscardBrainEdits()) {
+   242→   242→        return;
+   243→   243→      }
+   244→   244→      setEditingBrain(false);
+   245→   245→    }
+   246→   246→    setFolderFilter(nextFolder);
+   247→   247→  };
+   248→   248→
+   249→   249→  const handleSelectBrainNote = (
+   250→   250→    itemId: string,
+   251→   251→    opts?: { ensureVisible?: boolean; switchToBrainTab?: boolean }
+   252→   252→  ) => {
+   253→   253→    if (editingBrain && activeBrain?.id !== itemId) {
+   254→   254→      if (!confirmDiscardBrainEdits()) {
+   255→   255→        return;
+   256→   256→      }
+   257→   257→    }
+   258→   258→    if (opts?.ensureVisible && !filteredBrain.some((b) => b.id === itemId)) {
+   259→   259→      setBrainSearch('');
+   260→   260→      setFolderFilter('ALL');
+   261→   261→    }
+   262→   262→    if (opts?.switchToBrainTab && activeTab !== 'brain') {
+   263→   263→      onTabChange('brain');
+   264→   264→    }
+   265→   265→    onSelectBrain(itemId);
+   266→   266→    onInspect({ kind: 'brain', itemId });
+   267→   267→    setEditingBrain(false);
+   268→   268→  };
+   269→   269→
+   270→   270→  const handleCreateQuickNote = () => {
+   271→   271→    if (editingBrain && !window.confirm('Discard unsaved edits to the current note?')) {
+   272→   272→      return;
+   273→   273→    }
+   274→   274→    const newNote: BrainItem = {
+   275→   275→      id: `brain-${Date.now()}`,
+   276→   276→      title: 'Untitled Vault Note',
+   277→   277→      folder: 'Notes',
+   278→   278→      projectId: null,
+   279→   279→      tags: ['draft'],
+   280→   280→      content: 'Write markdown notes, architectural decisions, or [[backlinks]] here.',
+   281→   281→      backlinks: [],
+   282→   282→      pinned: false,
+   283→   283→      updatedAt: new Date().toISOString(),
+   284→   284→      source: 'Manual Note',
+   285→   285→    };
+   286→   286→    justCreatedNoteIdRef.current = newNote.id;
+   287→   287→    onAddBrainItem(newNote);
+   288→   288→    onSelectBrain(newNote.id);
+   289→   289→    onInspect({ kind: 'brain', itemId: newNote.id });
+   290→   290→    setDraftTitle(newNote.title);
+   291→   291→    setDraftContent(newNote.content);
+   292→   292→    setEditingBrain(true);
+   293→   293→  };
+   294→   294→
+   295→   295→  const handleRunLibrarian = async (e: React.FormEvent) => {
+   296→   296→    e.preventDefault();
+   297→   297→    if (!inboxText.trim() || ingesting) return;
+   298→   298→    setIngesting(true);
+   299→   299→    setIngestError(null);
+   300→   300→    setIngestSummary(null);
+   301→   301→
+   302→   302→    const project = state.projects.find((p) => p.id === inboxProjectId) ?? null;
+   303→   303→
+   304→   304→    onAddLog({
+   305→   305→      source: 'Privacy',
+   306→   306→      level: privacyPreview.redactionCount > 0 ? 'warn' : 'info',
+   307→   307→      message:
+   308→   308→        privacyPreview.redactionCount > 0
+   309→   309→          ? `Redacted ${privacyPreview.redactionCount} secret pattern(s) before Librarian pipeline`
+   310→   310→          : 'Privacy Guard verified clean input',
+   311→   311→      detail: privacyPreview.matchedRules.join(', ') || undefined,
+   312→   312→    });
+   313→   313→
+   314→   314→    try {
+   315→   315→      const res = await fetch('/api/librarian', {
+   316→   316→        method: 'POST',
+   317→   317→        headers: { 'Content-Type': 'application/json' },
+   318→   318→        body: JSON.stringify({
+   319→   319→          title: inboxTitle.trim() || undefined,
+   320→   320→          rawText: inboxText,
+   321→   321→          sourceType: 'Inbox Drop',
+   322→   322→          projectName: project?.name ?? null,
+   323→   323→          redactSecrets: state.settings.redactSecretsOnIngest,
+   324→   324→        }),
+   325→   325→      });
+   326→   326→      const data = await res.json();
+   327→   327→      if (!res.ok) throw new Error(data.error || 'Librarian ingestion failed.');
+   328→   328→
+   329→   329→      const nowMs = Date.now();
+   330→   330→      const mapped = mapLibrarianResultToKnowledge({
+   331→   331→        result: data.result,
+   332→   332→        redactedContent: data.redactedContent,
+   333→   333→        projectId: project?.id ?? null,
+   334→   334→        existingGraphNodes: state.graphNodes,
+   335→   335→        timestampMs: nowMs,
+   336→   336→        updatedAtIso: new Date(nowMs).toISOString(),
+   337→   337→      });
+   338→   338→
+   339→   339→      onAddBrainItem(mapped.brainItem);
+   340→   340→      onUpsertWikiPage(mapped.wikiPage);
+   341→   341→      onMergeGraph(mapped.nodes, mapped.edges);
+   342→   342→
+   343→   343→      setRecentIngests((prev) => [
+   344→   344→        {
+   345→   345→          id: `ingest-${nowMs}`,
+   346→   346→          title: mapped.brainItem.title,
+   347→   347→          time: new Date(nowMs).toLocaleTimeString([], {
+   348→   348→            hour: '2-digit',
+   349→   349→            minute: '2-digit',
+   350→   350→            second: '2-digit',
+   351→   351→          }),
+   352→   352→          status: 'filed',
+   353→   353→          brainId: mapped.brainItem.id,
+   354→   354→        },
+   355→   355→        ...prev,
+   356→   356→      ]);
+   357→   357→
+   358→   358→      setIngestSummary(
+   359→   359→        `Filed "${mapped.brainItem.title}" into Brain (${mapped.validFolder}), compiled Wiki entry "${mapped.wikiPage.title}", added ${mapped.nodes.length} graph node(s), and redacted ${data.redactionCount} secret(s).`
+   360→   360→      );
+   361→   361→      setInboxTitle('');
+   362→   362→      setInboxText('');
+   363→   363→
+   364→   364→      onAddLog({
+   365→   365→        source: 'Librarian',
+   366→   366→        level: 'success',
+   367→   367→        message: `Ingested "${mapped.brainItem.title}" -> Brain + Wiki + ${mapped.nodes.length} Graph nodes (${data.latencyMs}ms)`,
+   368→   368→        detail: `${data.chunksCount} chunk(s) · ${data.redactionCount} redaction(s)`,
+   369→   369→      });
+   370→   370→    } catch (err) {
+   371→   371→      const msg = err instanceof Error ? err.message : 'Librarian failed.';
+   372→   372→      const nowMs = Date.now();
+   373→   373→      setIngestError(msg);
+   374→   374→      setRecentIngests((prev) => [
+   375→   375→        {
+   376→   376→          id: `ingest-${nowMs}`,
+   377→   377→          title: inboxTitle.trim() || 'Untitled Capture',
+   378→   378→          time: new Date(nowMs).toLocaleTimeString([], {
+   379→   379→            hour: '2-digit',
+   380→   380→            minute: '2-digit',
+   381→   381→            second: '2-digit',
+   382→   382→          }),
+   383→   383→          status: 'failed',
+   384→   384→        },
+   385→   385→        ...prev,
+   386→   386→      ]);
+   387→   387→      onAddLog({ source: 'Librarian', level: 'error', message: msg });
+   388→   388→    } finally {
+   389→   389→      setIngesting(false);
+   390→   390→    }
+   391→   391→  };
+   392→   392→
+   393→   393→  const visibleNodes = useMemo(() => {
+   394→   394→    if (graphFilter === 'ALL') return state.graphNodes;
+   395→   395→    return state.graphNodes.filter((n) => n.type === graphFilter);
+   396→   396→  }, [state.graphNodes, graphFilter]);
+   397→   397→
+   398→   398→  const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
+   399→   399→
+   400→   400→  const visibleEdges = useMemo(
+   401→   401→    () => state.graphEdges.filter((e) => visibleNodeIds.has(e.source) && visibleNodeIds.has(e.target)),
+   402→   402→    [state.graphEdges, visibleNodeIds]
+   403→   403→  );
+   404→   404→
+   405→   405→  const handleSelectGraphNode = (nodeId: string) => {
+   406→   406→    setActiveNodeId(nodeId);
+   407→   407→    onInspect({ kind: 'node', nodeId });
+   408→   408→  };
+   409→   409→
+   410→   410→  return (
+   411→   411→    <div className="flex flex-col h-full">
+   412→   412→      {/* Sub-module Tabs */}
+   413→   413→      <div className="px-6 py-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 flex flex-wrap items-center justify-between gap-4 shrink-0">
+   414→   414→        <div
+   415→   415→          role="tablist"
+   416→   416→          aria-label="Knowledge sections"
+   417→   417→          className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80"
+   418→   418→        >
+   419→   419→          {[
+   420→   420→            { id: 'brain' as const, label: 'Brain Vault', icon: <Brain className="w-3.5 h-3.5" /> },
+   421→   421→            { id: 'wiki' as const, label: 'LLM Wiki', icon: <BookOpen className="w-3.5 h-3.5" /> },
+   422→   422→            { id: 'graph' as const, label: 'Knowledge Graph', icon: <GitBranch className="w-3.5 h-3.5" /> },
+   423→   423→            { id: 'inbox' as const, label: 'Inbox (Librarian)', icon: <Inbox className="w-3.5 h-3.5" /> },
+   424→   424→          ].map((t) => (
+   425→   425→            <button
+   426→   426→              key={t.id}
+   427→   427→              type="button"
+   428→   428→              role="tab"
+   429→   429→              aria-selected={activeTab === t.id}
+   430→   430→              onClick={() => handleTabClick(t.id)}
+   431→   431→              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+   432→   432→                activeTab === t.id
+   433→   433→                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+   434→   434→                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+   435→   435→              }`}
+   436→   436→            >
+   437→   437→              {t.icon}
+   438→   438→              <span>{t.label}</span>
+   439→   439→            </button>
+   440→   440→          ))}
+   441→   441→        </div>
+   442→   442→
+   443→   443→        <div className="text-xs font-mono tabular-nums text-slate-500">
+   444→   444→          {state.brainItems.length} notes · {state.wikiPages.length} wiki pages · {state.graphNodes.length} nodes
+   445→   445→        </div>
+   446→   446→      </div>
+   447→   447→
+   448→   448→      {/* Tab Content */}
+   449→   449→      <div className="flex-1 overflow-y-auto">
+   450→   450→        {activeTab === 'brain' && (
+   451→   451→          <div className="grid grid-cols-1 lg:grid-cols-12 h-full min-h-[540px]">
+   452→   452→            {/* Left List */}
+   453→   453→            <div className="lg:col-span-4 border-r border-slate-200 dark:border-slate-800 flex flex-col bg-white dark:bg-slate-900/40 min-h-0">
+   454→   454→              <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5 shrink-0">
+   455→   455→                <div className="flex items-center gap-2">
+   456→   456→                  <div className="relative flex-1">
+   457→   457→                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+   458→   458→                    <input
+   459→   459→                      value={brainSearch}
+   460→   460→                      onChange={(e) => handleBrainSearchChange(e.target.value)}
+   461→   461→                      placeholder="Filter vault..."
+   462→   462→                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   463→   463→                    />
+   464→   464→                  </div>
+   465→   465→                  <button
+   466→   466→                    type="button"
+   467→   467→                    onClick={handleCreateQuickNote}
+   468→   468→                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 whitespace-nowrap"
+   469→   469→                  >
+   470→   470→                    <FilePlus2 className="w-3.5 h-3.5" />
+   471→   471→                    Note
+   472→   472→                  </button>
+   473→   473→                </div>
+   474→   474→
+   475→   475→                <select
+   476→   476→                  aria-label="Filter folder"
+   477→   477→                  value={folderFilter}
+   478→   478→                  onChange={(e) => handleFolderFilterChange(e.target.value)}
+   479→   479→                  className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
+   480→   480→                >
+   481→   481→                  <option value="ALL">All Vault Folders ({state.brainItems.length})</option>
+   482→   482→                  {FOLDERS.map((f) => (
+   483→   483→                    <option key={f} value={f}>
+   484→   484→                      {f} ({state.brainItems.filter((b) => b.folder === f).length})
+   485→   485→                    </option>
+   486→   486→                  ))}
+   487→   487→                </select>
+   488→   488→              </div>
+   489→   489→
+   490→   490→              <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+   491→   491→                {filteredBrain.length === 0 ? (
+   492→   492→                  <div className="p-6 text-center text-xs text-slate-500">
+   493→   493→                    No notes match the current filter.
+   494→   494→                  </div>
+   495→   495→                ) : (
+   496→   496→                  filteredBrain.map((item) => {
+   497→   497→                    const selected = activeBrain?.id === item.id;
+   498→   498→                    return (
+   499→   499→                      <button
+   500→   500→                        key={item.id}
+   501→   501→                        type="button"
+   502→   502→                        onClick={() => handleSelectBrainNote(item.id)}
+   503→   503→                        className={`w-full p-3.5 text-left transition-colors ${
+   504→   504→                          selected
+   505→   505→                            ? 'bg-indigo-50/70 dark:bg-indigo-950/40'
+   506→   506→                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+   507→   507→                        }`}
+   508→   508→                      >
+   509→   509→                        <div className="flex items-center justify-between gap-2">
+   510→   510→                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+   511→   511→                            {item.title}
+   512→   512→                          </span>
+   513→   513→                          {item.pinned && <Pin className="w-3 h-3 text-indigo-500 shrink-0" />}
+   514→   514→                        </div>
+   515→   515→                        <div className="mt-1 text-[11px] text-slate-500 truncate">
+   516→   516→                          {item.folder} · {item.tags.join(' · ')}
+   517→   517→                        </div>
+   518→   518→                      </button>
+   519→   519→                    );
+   520→   520→                  })
+   521→   521→                )}
+   522→   522→              </div>
+   523→   523→            </div>
+   524→   524→
+   525→   525→            {/* Right Markdown Editor / Reader */}
+   526→   526→            <div className="lg:col-span-8 p-6 overflow-y-auto min-h-0">
+   527→   527→              {activeBrain ? (
+   528→   528→                <div className="max-w-3xl space-y-5">
+   529→   529→                  <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+   530→   530→                    <div>
+   531→   531→                      <div className="text-xs font-mono text-slate-500">
+   532→   532→                        {activeBrain.folder} · {activeBrain.source ?? 'Vault'} · {activeBrain.tags.join(' · ')}
+   533→   533→                      </div>
+   534→   534→                      {editingBrain ? (
+   535→   535→                        <input
+   536→   536→                          value={draftTitle}
+   537→   537→                          onChange={(e) => setDraftTitle(e.target.value)}
+   538→   538→                          className="mt-2 w-full px-3 py-1.5 text-lg font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+   539→   539→                        />
+   540→   540→                      ) : (
+   541→   541→                        <h2 className="mt-1 text-xl font-semibold text-slate-900 dark:text-white">
+   542→   542→                          {activeBrain.title}
+   543→   543→                        </h2>
+   544→   544→                      )}
+   545→   545→                    </div>
+   546→   546→
+   547→   547→                    <div className="flex items-center gap-2 shrink-0">
+   548→   548→                      <button
+   549→   549→                        type="button"
+   550→   550→                        onClick={() => onUpdateBrainItem(activeBrain.id, { pinned: !activeBrain.pinned })}
+   551→   551→                        className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800"
+   552→   552→                      >
+   553→   553→                        {activeBrain.pinned ? 'Unpin' : 'Pin'}
+   554→   554→                      </button>
+   555→   555→                      {editingBrain ? (
+   556→   556→                        <button
+   557→   557→                          type="button"
+   558→   558→                          onClick={handleSaveBrainEdit}
+   559→   559→                          className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+   560→   560→                        >
+   561→   561→                          Save Note
+   562→   562→                        </button>
+   563→   563→                      ) : (
+   564→   564→                        <button
+   565→   565→                          type="button"
+   566→   566→                          onClick={handleStartEditBrain}
+   567→   567→                          className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900"
+   568→   568→                        >
+   569→   569→                          Edit Markdown
+   570→   570→                        </button>
+   571→   571→                      )}
+   572→   572→                    </div>
+   573→   573→                  </div>
+   574→   574→
+   575→   575→                  {editingBrain ? (
+   576→   576→                    <textarea
+   577→   577→                      rows={14}
+   578→   578→                      value={draftContent}
+   579→   579→                      onChange={(e) => setDraftContent(e.target.value)}
+   580→   580→                      className="w-full p-4 text-sm font-mono rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 leading-relaxed"
+   581→   581→                    />
+   582→   582→                  ) : (
+   583→   583→                    <div className="prose prose-sm dark:prose-invert max-w-none">
+   584→   584→                      <Markdown>{activeBrain.content}</Markdown>
+   585→   585→                    </div>
+   586→   586→                  )}
+   587→   587→
+   588→   588→                  {activeBrain.backlinks.length > 0 && (
+   589→   589→                    <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+   590→   590→                      <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+   591→   591→                        Backlinks
+   592→   592→                      </div>
+   593→   593→                      <div className="flex flex-wrap gap-2">
+   594→   594→                        {activeBrain.backlinks.map((ref) => {
+   595→   595→                          const normalized = ref.trim().toLowerCase();
+   596→   596→                          const targetNote =
+   597→   597→                            brainById.get(ref) ??
+   598→   598→                            state.brainItems.find((b) => b.title.toLowerCase() === normalized);
+   599→   599→                          if (targetNote) {
+   600→   600→                            return (
+
+[showing lines 1-600 of 1161; use offset=601 with limit to continue reading]

@@ -1,0 +1,908 @@
+     1→'use client';
+     2→
+     3→import React, { useCallback, useEffect, useState } from 'react';
+     4→import { AnimatePresence, motion } from 'motion/react';
+     5→import {
+     6→  Bot,
+     7→  Brain,
+     8→  ChevronDown,
+     9→  FolderKanban,
+    10→  Home,
+    11→  MessageSquare,
+    12→  Moon,
+    13→  PanelLeft,
+    14→  PanelRight,
+    15→  Plus,
+    16→  Puzzle,
+    17→  Search,
+    18→  Settings,
+    19→  Sun,
+    20→  Terminal,
+    21→  Zap,
+    22→} from 'lucide-react';
+    23→import { INITIAL_CORTEX_STATE } from '@/lib/seed-data';
+    24→import { BOTTOM_NAV_ITEMS, PRIMARY_NAV_ITEMS } from '@/mock/nav';
+    25→import type {
+    26→  AgentDefinition,
+    27→  BrainItem,
+    28→  ChatMode,
+    29→  ChatThread,
+    30→  CortexState,
+    31→  GraphEdge,
+    32→  GraphNode,
+    33→  InspectorTarget,
+    34→  KnowledgeTab,
+    35→  ModuleId,
+    36→  NavIconName,
+    37→  ProjectSpace,
+    38→  RouterSettings,
+    39→  RunLogEntry,
+    40→  WikiPage,
+    41→  WorkflowDef,
+    42→} from '@/lib/types';
+    43→import { CommandPalette } from './CommandPalette';
+    44→import { BrowserToolsSidebar } from './BrowserToolsSidebar';
+    45→import { HomeModule } from './modules/HomeModule';
+    46→import { ChatModule } from './modules/ChatModule';
+    47→import { AgentsModule } from './modules/AgentsModule';
+    48→import { KnowledgeModule } from './modules/KnowledgeModule';
+    49→import { ProjectsModule } from './modules/ProjectsModule';
+    50→import { WorkflowsModule } from './modules/WorkflowsModule';
+    51→import { PluginsModule } from './modules/PluginsModule';
+    52→import { SettingsModule } from './modules/SettingsModule';
+    53→
+    54→const STORAGE_KEY = 'cortex-harness-state-v1';
+    55→const CONTEXT_PANEL_STORAGE_KEY = 'cortex-context-panel-open';
+    56→
+    57→const NAV_ICONS: Record<NavIconName, React.ReactNode> = {
+    58→  home: <Home className="w-[18px] h-[18px]" />,
+    59→  chat: <MessageSquare className="w-[18px] h-[18px]" />,
+    60→  agents: <Bot className="w-[18px] h-[18px]" />,
+    61→  knowledge: <Brain className="w-[18px] h-[18px]" />,
+    62→  projects: <FolderKanban className="w-[18px] h-[18px]" />,
+    63→  workflows: <Zap className="w-[18px] h-[18px]" />,
+    64→  plugins: <Puzzle className="w-[18px] h-[18px]" />,
+    65→  settings: <Settings className="w-[18px] h-[18px]" />,
+    66→};
+    67→
+    68→export function CortexShell() {
+    69→  const [state, setState] = useState<CortexState>(INITIAL_CORTEX_STATE);
+    70→  const [hydrated, setHydrated] = useState(false);
+    71→
+    72→  const [activeModule, setActiveModule] = useState<ModuleId>('home');
+    73→  const [knowledgeTab, setKnowledgeTab] = useState<KnowledgeTab>('brain');
+    74→  const [activeChatId, setActiveChatId] = useState<string>(INITIAL_CORTEX_STATE.chats[0].id);
+    75→  const [selectedAgentId, setSelectedAgentId] = useState<string>(INITIAL_CORTEX_STATE.agents[0].id);
+    76→  const [selectedBrainId, setSelectedBrainId] = useState<string>(INITIAL_CORTEX_STATE.brainItems[0].id);
+    77→  const [selectedWikiId, setSelectedWikiId] = useState<string>(INITIAL_CORTEX_STATE.wikiPages[0].id);
+    78→  const [selectedProjectId, setSelectedProjectId] = useState<string>(INITIAL_CORTEX_STATE.projects[0].id);
+    79→
+    80→  const [contextOpen, setContextOpen] = useState(true);
+    81→  const [inspectorOpen, setInspectorOpen] = useState(true);
+    82→  const [browserToolsWidth, setBrowserToolsWidth] = useState(400);
+    83→  const [runLogOpen, setRunLogOpen] = useState(false);
+    84→  const [paletteOpen, setPaletteOpen] = useState(false);
+    85→  const [inspectorTarget, setInspectorTarget] = useState<InspectorTarget>({
+    86→    kind: 'chat',
+    87→    chatId: INITIAL_CORTEX_STATE.chats[0].id,
+    88→  });
+    89→
+    90→  // Load persisted state on mount asynchronously to preserve SSR hydration
+    91→  useEffect(() => {
+    92→    const raf = requestAnimationFrame(() => {
+    93→      try {
+    94→        const saved = localStorage.getItem(STORAGE_KEY);
+    95→        if (saved) {
+    96→          const parsed = JSON.parse(saved) as CortexState;
+    97→          if (parsed && Array.isArray(parsed.agents) && Array.isArray(parsed.projects)) {
+    98→            setState(parsed);
+    99→          }
+   100→        }
+   101→        const savedContextOpen = localStorage.getItem(CONTEXT_PANEL_STORAGE_KEY);
+   102→        if (savedContextOpen === 'true') setContextOpen(true);
+   103→        else if (savedContextOpen === 'false') setContextOpen(false);
+   104→      } catch {
+   105→        // Ignore corrupt localStorage and fall back to seed
+   106→      }
+   107→      setHydrated(true);
+   108→    });
+   109→    return () => cancelAnimationFrame(raf);
+   110→  }, []);
+   111→
+   112→  // Persist state & sync dark mode class
+   113→  useEffect(() => {
+   114→    if (!hydrated) return;
+   115→    try {
+   116→      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+   117→    } catch {
+   118→      // Ignore storage quota errors
+   119→    }
+   120→  }, [state, hydrated]);
+   121→
+   122→  useEffect(() => {
+   123→    if (!hydrated) return;
+   124→    try {
+   125→      localStorage.setItem(CONTEXT_PANEL_STORAGE_KEY, String(contextOpen));
+   126→    } catch {
+   127→      // Ignore storage quota errors
+   128→    }
+   129→  }, [contextOpen, hydrated]);
+   130→
+   131→  useEffect(() => {
+   132→    const root = document.documentElement;
+   133→    if (state.settings.theme === 'dark') {
+   134→      root.classList.add('dark');
+   135→    } else {
+   136→      root.classList.remove('dark');
+   137→    }
+   138→  }, [state.settings.theme]);
+   139→
+   140→  // Global Ctrl+K / Cmd+K and Ctrl+B / Cmd+B listeners
+   141→  useEffect(() => {
+   142→    const onKey = (e: KeyboardEvent) => {
+   143→      const key = e.key.toLowerCase();
+   144→      if ((e.metaKey || e.ctrlKey) && key === 'k') {
+   145→        e.preventDefault();
+   146→        setPaletteOpen((v) => !v);
+   147→        return;
+   148→      }
+   149→      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && key === 'b') {
+   150→        const target = e.target as HTMLElement | null;
+   151→        if (
+   152→          target &&
+   153→          (target.tagName === 'INPUT' ||
+   154→            target.tagName === 'TEXTAREA' ||
+   155→            target.tagName === 'SELECT' ||
+   156→            target.isContentEditable)
+   157→        ) {
+   158→          return;
+   159→        }
+   160→        e.preventDefault();
+   161→        setContextOpen((v) => !v);
+   162→      }
+   163→    };
+   164→    window.addEventListener('keydown', onKey);
+   165→    return () => window.removeEventListener('keydown', onKey);
+   166→  }, []);
+   167→
+   168→  const addLog = useCallback((entry: Omit<RunLogEntry, 'id' | 'timestamp'>) => {
+   169→    const now = new Date();
+   170→    const ts = now.toTimeString().slice(0, 8);
+   171→    setState((prev) => ({
+   172→      ...prev,
+   173→      runLogs: [
+   174→        { id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, timestamp: ts, ...entry },
+   175→        ...prev.runLogs,
+   176→      ].slice(0, 60),
+   177→    }));
+   178→  }, []);
+   179→
+   180→  const handleNavigate = useCallback(
+   181→    (
+   182→      mod: ModuleId,
+   183→      opts?: {
+   184→        knowledgeTab?: KnowledgeTab;
+   185→        inspector?: InspectorTarget;
+   186→        chatId?: string;
+   187→        projectId?: string | null;
+   188→      }
+   189→    ) => {
+   190→      setActiveModule(mod);
+   191→      if (opts?.knowledgeTab) setKnowledgeTab(opts.knowledgeTab);
+   192→      if (opts?.chatId) setActiveChatId(opts.chatId);
+   193→      if (opts?.projectId) setSelectedProjectId(opts.projectId);
+   194→      if (opts?.inspector) {
+   195→        setInspectorTarget(opts.inspector);
+   196→        if (opts.inspector.kind === 'brain') setSelectedBrainId(opts.inspector.itemId);
+   197→        if (opts.inspector.kind === 'wiki') setSelectedWikiId(opts.inspector.pageId);
+   198→        if (opts.inspector.kind === 'agent') setSelectedAgentId(opts.inspector.agentId);
+   199→      } else {
+   200→        if (mod === 'chat') setInspectorTarget({ kind: 'chat', chatId: opts?.chatId ?? activeChatId });
+   201→        if (mod === 'agents') setInspectorTarget({ kind: 'agent', agentId: selectedAgentId });
+   202→        if (mod === 'projects') setInspectorTarget({ kind: 'project', projectId: opts?.projectId ?? selectedProjectId });
+   203→      }
+   204→    },
+   205→    [activeChatId, selectedAgentId, selectedProjectId]
+   206→  );
+   207→
+   208→  const handleCreateChat = useCallback(
+   209→    (mode: ChatMode = 'new', projectId: string | null = null) => {
+   210→      const id = `chat-${Date.now()}`;
+   211→      const project = projectId ? state.projects.find((p) => p.id === projectId) : null;
+   212→      const newChat: ChatThread = {
+   213→        id,
+   214→        title: project ? `${project.name} Session` : 'New Conversation',
+   215→        mode,
+   216→        projectId,
+   217→        agentId: project?.defaultAgentId ?? 'hermes',
+   218→        modelId: state.settings.planningModel || 'gemini-4-hydrogen',
+   219→        messages: [],
+   220→        updatedAt: new Date().toISOString(),
+   221→      };
+   222→      setState((prev) => ({ ...prev, chats: [newChat, ...prev.chats] }));
+   223→      setActiveChatId(id);
+   224→      setActiveModule('chat');
+   225→      setInspectorTarget({ kind: 'chat', chatId: id });
+   226→    },
+   227→    [state.projects, state.settings.planningModel]
+   228→  );
+   229→
+   230→  const handleUpdateChat = useCallback((chatId: string, updater: (prev: ChatThread) => ChatThread) => {
+   231→    setState((prev) => ({
+   232→      ...prev,
+   233→      chats: prev.chats.map((c) => (c.id === chatId ? updater(c) : c)),
+   234→    }));
+   235→  }, []);
+   236→
+   237→  const handleToggleTask = useCallback((taskId: string) => {
+   238→    setState((prev) => ({
+   239→      ...prev,
+   240→      tasks: prev.tasks.map((t) =>
+   241→        t.id === taskId ? { ...t, status: t.status === 'done' ? 'todo' : 'done' } : t
+   242→      ),
+   243→    }));
+   244→  }, []);
+   245→
+   246→  const handleAddTask = useCallback((projectId: string, title: string) => {
+   247→    setState((prev) => ({
+   248→      ...prev,
+   249→      tasks: [
+   250→        ...prev.tasks,
+   251→        { id: `task-${Date.now()}`, projectId, title, status: 'todo', assigneeAgentId: 'planner' },
+   252→      ],
+   253→    }));
+   254→  }, []);
+   255→
+   256→  const handleSaveAgent = useCallback((agent: AgentDefinition) => {
+   257→    setState((prev) => {
+   258→      const exists = prev.agents.some((a) => a.id === agent.id);
+   259→      return {
+   260→        ...prev,
+   261→        agents: exists ? prev.agents.map((a) => (a.id === agent.id ? agent : a)) : [agent, ...prev.agents],
+   262→      };
+   263→    });
+   264→  }, []);
+   265→
+   266→  const handleAddBrainItem = useCallback((item: BrainItem) => {
+   267→    setState((prev) => ({ ...prev, brainItems: [item, ...prev.brainItems] }));
+   268→  }, []);
+   269→
+   270→  const handleUpdateBrainItem = useCallback((id: string, patch: Partial<BrainItem>) => {
+   271→    setState((prev) => ({
+   272→      ...prev,
+   273→      brainItems: prev.brainItems.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+   274→    }));
+   275→  }, []);
+   276→
+   277→  const handleUpsertWikiPage = useCallback((page: WikiPage) => {
+   278→    setState((prev) => {
+   279→      const exists = prev.wikiPages.some((w) => w.title.toLowerCase() === page.title.toLowerCase());
+   280→      return {
+   281→        ...prev,
+   282→        wikiPages: exists
+   283→          ? prev.wikiPages.map((w) => (w.title.toLowerCase() === page.title.toLowerCase() ? page : w))
+   284→          : [page, ...prev.wikiPages],
+   285→      };
+   286→    });
+   287→  }, []);
+   288→
+   289→  const handleMergeGraph = useCallback((nodes: GraphNode[], edges: GraphEdge[]) => {
+   290→    setState((prev) => {
+   291→      const nodeIds = new Set(prev.graphNodes.map((n) => n.id));
+   292→      const newNodes = nodes.filter((n) => !nodeIds.has(n.id));
+   293→      return {
+   294→        ...prev,
+   295→        graphNodes: [...prev.graphNodes, ...newNodes],
+   296→        graphEdges: [...prev.graphEdges, ...edges],
+   297→      };
+   298→    });
+   299→  }, []);
+   300→
+   301→  const handleCreateProject = useCallback((project: ProjectSpace) => {
+   302→    setState((prev) => ({ ...prev, projects: [...prev.projects, project] }));
+   303→  }, []);
+   304→
+   305→  const handleToggleWorkflow = useCallback((id: string) => {
+   306→    setState((prev) => ({
+   307→      ...prev,
+   308→      workflows: prev.workflows.map((w) => (w.id === id ? { ...w, enabled: !w.enabled } : w)),
+   309→    }));
+   310→  }, []);
+   311→
+   312→  const handleRunWorkflow = useCallback((id: string) => {
+   313→    setState((prev) => ({
+   314→      ...prev,
+   315→      workflows: prev.workflows.map((w) =>
+   316→        w.id === id ? { ...w, runCount: w.runCount + 1, lastRunAt: new Date().toISOString() } : w
+   317→      ),
+   318→    }));
+   319→  }, []);
+   320→
+   321→  const handleCreateWorkflow = useCallback((wf: WorkflowDef) => {
+   322→    setState((prev) => ({ ...prev, workflows: [wf, ...prev.workflows] }));
+   323→  }, []);
+   324→
+   325→  const handleTogglePlugin = useCallback((id: string) => {
+   326→    setState((prev) => ({
+   327→      ...prev,
+   328→      plugins: prev.plugins.map((p) => (p.id === id ? { ...p, connected: !p.connected } : p)),
+   329→    }));
+   330→  }, []);
+   331→
+   332→  const handleUpdateSettings = useCallback((patch: Partial<RouterSettings>) => {
+   333→    setState((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }));
+   334→  }, []);
+   335→
+   336→  const handleResetWorkspace = useCallback(() => {
+   337→    localStorage.removeItem(STORAGE_KEY);
+   338→    setState(INITIAL_CORTEX_STATE);
+   339→    setActiveChatId(INITIAL_CORTEX_STATE.chats[0].id);
+   340→  }, []);
+   341→
+   342→  const breadcrumbLabel = (() => {
+   343→    switch (activeModule) {
+   344→      case 'home':
+   345→        return 'Mission Control';
+   346→      case 'chat':
+   347→        return `Chat / ${state.chats.find((c) => c.id === activeChatId)?.title ?? 'Session'}`;
+   348→      case 'agents':
+   349→        return `Agents / ${state.agents.find((a) => a.id === selectedAgentId)?.name ?? 'Fleet'}`;
+   350→      case 'knowledge':
+   351→        return `Knowledge / ${knowledgeTab.charAt(0).toUpperCase() + knowledgeTab.slice(1)}`;
+   352→      case 'projects':
+   353→        return `Projects / ${state.projects.find((p) => p.id === selectedProjectId)?.name ?? 'Spaces'}`;
+   354→      case 'workflows':
+   355→        return 'Workflows';
+   356→      case 'plugins':
+   357→        return 'Plugins & MCP';
+   358→      case 'settings':
+   359→        return 'Settings';
+   360→    }
+   361→  })();
+   362→
+   363→  const renderContextPanel = () => {
+   364→    if (activeModule === 'chat') {
+   365→      return (
+   366→        <div className="space-y-3">
+   367→          <button
+   368→            type="button"
+   369→            onClick={() => handleCreateChat('new')}
+   370→            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+   371→          >
+   372→            <Plus className="w-3.5 h-3.5" />
+   373→            New Chat
+   374→          </button>
+   375→          <div className="text-[11px] font-medium text-slate-400 pt-1">Conversations</div>
+   376→          <div className="space-y-1">
+   377→            {state.chats.map((c) => {
+   378→              const proj = state.projects.find((p) => p.id === c.projectId);
+   379→              const active = c.id === activeChatId;
+   380→              return (
+   381→                <button
+   382→                  key={c.id}
+   383→                  type="button"
+   384→                  onClick={() => {
+   385→                    setActiveChatId(c.id);
+   386→                    setInspectorTarget({ kind: 'chat', chatId: c.id });
+   387→                  }}
+   388→                  className={`w-full px-2.5 py-2 rounded-lg text-left transition-colors ${
+   389→                    active
+   390→                      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200'
+   391→                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+   392→                  }`}
+   393→                >
+   394→                  <div className="text-xs font-medium truncate">{c.title}</div>
+   395→                  <div className="text-[11px] text-slate-500 truncate">
+   396→                    {proj ? proj.name : 'Global'} · {c.mode}
+   397→                  </div>
+   398→                </button>
+   399→              );
+   400→            })}
+   401→          </div>
+   402→        </div>
+   403→      );
+   404→    }
+   405→
+   406→    if (activeModule === 'agents') {
+   407→      return (
+   408→        <div className="space-y-1.5">
+   409→          <div className="text-[11px] font-medium text-slate-400 pb-1">Agent Fleet ({state.agents.length})</div>
+   410→          {state.agents.map((a) => (
+   411→            <button
+   412→              key={a.id}
+   413→              type="button"
+   414→              onClick={() => {
+   415→                setSelectedAgentId(a.id);
+   416→                setInspectorTarget({ kind: 'agent', agentId: a.id });
+   417→              }}
+   418→              className={`w-full px-2.5 py-2 rounded-lg text-left transition-colors ${
+   419→                selectedAgentId === a.id
+   420→                  ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200'
+   421→                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+   422→              }`}
+   423→            >
+   424→              <div className="text-xs font-medium truncate">{a.name}</div>
+   425→              <div className="text-[11px] text-slate-500 truncate">{a.roleTag}</div>
+   426→            </button>
+   427→          ))}
+   428→        </div>
+   429→      );
+   430→    }
+   431→
+   432→    if (activeModule === 'knowledge') {
+   433→      return (
+   434→        <div className="space-y-4">
+   435→          <div className="space-y-1">
+   436→            <div className="text-[11px] font-medium text-slate-400 pb-1">Knowledge Views</div>
+   437→            {(['brain', 'wiki', 'graph', 'inbox'] as KnowledgeTab[]).map((tab) => (
+   438→              <button
+   439→                key={tab}
+   440→                type="button"
+   441→                onClick={() => setKnowledgeTab(tab)}
+   442→                className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs font-medium capitalize ${
+   443→                  knowledgeTab === tab
+   444→                    ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200'
+   445→                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+   446→                }`}
+   447→              >
+   448→                {tab === 'inbox' ? 'Inbox (Librarian)' : tab}
+   449→              </button>
+   450→            ))}
+   451→          </div>
+   452→
+   453→          <div className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-800">
+   454→            <div className="text-[11px] font-medium text-slate-400 pb-1">Recent Vault Notes</div>
+   455→            {state.brainItems.slice(0, 6).map((b) => (
+   456→              <button
+   457→                key={b.id}
+   458→                type="button"
+   459→                onClick={() => {
+   460→                  setKnowledgeTab('brain');
+   461→                  setSelectedBrainId(b.id);
+   462→                  setInspectorTarget({ kind: 'brain', itemId: b.id });
+   463→                }}
+   464→                className="w-full px-2 py-1.5 rounded text-left text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 truncate"
+   465→              >
+   466→                {b.title}
+   467→              </button>
+   468→            ))}
+   469→          </div>
+   470→        </div>
+   471→      );
+   472→    }
+   473→
+   474→    if (activeModule === 'projects') {
+   475→      return (
+   476→        <div className="space-y-1.5">
+   477→          <div className="text-[11px] font-medium text-slate-400 pb-1">
+   478→            Project Spaces ({state.projects.length})
+   479→          </div>
+   480→          {state.projects.map((p) => (
+   481→            <button
+   482→              key={p.id}
+   483→              type="button"
+   484→              onClick={() => {
+   485→                setSelectedProjectId(p.id);
+   486→                setInspectorTarget({ kind: 'project', projectId: p.id });
+   487→              }}
+   488→              className={`w-full px-2.5 py-2 rounded-lg text-left transition-colors ${
+   489→                selectedProjectId === p.id
+   490→                  ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200'
+   491→                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+   492→              }`}
+   493→            >
+   494→              <div className="text-xs font-medium truncate">{p.name}</div>
+   495→              <div className="text-[11px] font-mono tabular-nums text-slate-500">{p.filesCount} files</div>
+   496→            </button>
+   497→          ))}
+   498→        </div>
+   499→      );
+   500→    }
+   501→
+   502→    if (activeModule === 'workflows') {
+   503→      return (
+   504→        <div className="space-y-1.5">
+   505→          <div className="text-[11px] font-medium text-slate-400 pb-1">Pipelines</div>
+   506→          {state.workflows.map((w) => (
+   507→            <button
+   508→              key={w.id}
+   509→              type="button"
+   510→              onClick={() => setInspectorTarget({ kind: 'workflow', workflowId: w.id })}
+   511→              className="w-full px-2.5 py-2 rounded-lg text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800/60"
+   512→            >
+   513→              <div className="font-medium text-slate-800 dark:text-slate-200 truncate">{w.name}</div>
+   514→              <div className="text-[11px] text-slate-500">
+   515→                {w.triggerType} · {w.enabled ? 'Active' : 'Paused'}
+   516→              </div>
+   517→            </button>
+   518→          ))}
+   519→        </div>
+   520→      );
+   521→    }
+   522→
+   523→    return (
+   524→      <div className="space-y-4">
+   525→        <div className="space-y-1">
+   526→          <div className="text-[11px] font-medium text-slate-400 pb-1">Quick Jump</div>
+   527→          <button
+   528→            type="button"
+   529→            onClick={() => handleCreateChat('new')}
+   530→            className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50"
+   531→          >
+   532→            + Start New Chat
+   533→          </button>
+   534→          <button
+   535→            type="button"
+   536→            onClick={() => handleNavigate('knowledge', { knowledgeTab: 'inbox' })}
+   537→            className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+   538→          >
+   539→            Drop Note to Librarian
+   540→          </button>
+   541→          <button
+   542→            type="button"
+   543→            onClick={() => handleNavigate('knowledge', { knowledgeTab: 'graph' })}
+   544→            className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+   545→          >
+   546→            Explore Knowledge Graph
+   547→          </button>
+   548→        </div>
+   549→
+   550→        <div className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-800">
+   551→          <div className="text-[11px] font-medium text-slate-400 pb-1">Pinned Projects</div>
+   552→          {state.projects.map((p) => (
+   553→            <button
+   554→              key={p.id}
+   555→              type="button"
+   556→              onClick={() =>
+   557→                handleNavigate('projects', {
+   558→                  projectId: p.id,
+   559→                  inspector: { kind: 'project', projectId: p.id },
+   560→                })
+   561→              }
+   562→              className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60 truncate"
+   563→            >
+   564→              {p.name}
+   565→            </button>
+   566→          ))}
+   567→        </div>
+   568→      </div>
+   569→    );
+   570→  };
+   571→
+   572→  return (
+   573→    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+   574→      {/* Top Bar (3-zone clean contract) */}
+   575→      <header className="h-12 px-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4 shrink-0">
+   576→        {/* Zone 1: Brand + Context Toggle + Breadcrumb */}
+   577→        <div className="flex items-center gap-3 min-w-0">
+   578→          <button
+   579→            type="button"
+   580→            onClick={() => setContextOpen((v) => !v)}
+   581→            className="hidden md:inline-flex p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+   582→            aria-label="Toggle Context Panel"
+   583→            title="Toggle Context Panel (Ctrl+B)"
+   584→          >
+   585→            <PanelLeft className="w-4 h-4" />
+   586→          </button>
+   587→          <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+   588→            CORTEX Harness
+   589→          </span>
+   590→          <span className="hidden sm:inline text-slate-300 dark:text-slate-700">/</span>
+   591→          <span className="hidden sm:inline text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
+   592→            {breadcrumbLabel}
+   593→          </span>
+   594→        </div>
+   595→
+   596→        {/* Zone 2: Ctrl+K Global Command Trigger */}
+   597→        <button
+   598→          type="button"
+   599→          onClick={() => setPaletteOpen(true)}
+   600→          className="hidden md:flex items-center justify-between gap-6 px-3 py-1.5 w-80 text-xs text-slate-500 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-700 transition-colors shrink-0"
+   601→        >
+   602→          <span className="inline-flex items-center gap-2">
+   603→            <Search className="w-3.5 h-3.5" />
+   604→            <span>Search Brain, Wiki, Chats, Agents...</span>
+   605→          </span>
+   606→          <kbd className="font-mono text-[10px] text-slate-400">Ctrl+K</kbd>
+   607→        </button>
+   608→
+   609→        {/* Zone 3: Workspace Controls */}
+   610→        <div className="flex items-center gap-1.5 shrink-0">
+   611→          <button
+   612→            type="button"
+   613→            onClick={() => setPaletteOpen(true)}
+   614→            className="md:hidden p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+   615→            aria-label="Search"
+   616→          >
+   617→            <Search className="w-4 h-4" />
+   618→          </button>
+   619→          <button
+   620→            type="button"
+   621→            onClick={() => setRunLogOpen((v) => !v)}
+   622→            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+   623→              runLogOpen
+   624→                ? 'bg-slate-200 dark:bg-slate-800 text-slate-900 dark:text-white'
+   625→                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+   626→            }`}
+   627→          >
+   628→            <Terminal className="w-3.5 h-3.5" />
+   629→            <span className="hidden sm:inline">Run Log</span>
+   630→          </button>
+   631→          <button
+   632→            type="button"
+   633→            onClick={() => setInspectorOpen((v) => !v)}
+   634→            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+   635→              inspectorOpen
+   636→                ? 'bg-slate-200 dark:bg-slate-800 text-slate-900 dark:text-white'
+   637→                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+   638→            }`}
+   639→            aria-label="Toggle browser tools sidebar"
+   640→            aria-pressed={inspectorOpen}
+   641→            title="Toggle browser tools"
+   642→          >
+   643→            <PanelRight className="w-3.5 h-3.5" />
+   644→            <span className="hidden sm:inline">Browser tools</span>
+   645→          </button>
+   646→          <button
+   647→            type="button"
+   648→            onClick={() =>
+   649→              handleUpdateSettings({ theme: state.settings.theme === 'dark' ? 'light' : 'dark' })
+   650→            }
+   651→            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+   652→            aria-label="Toggle Theme"
+   653→          >
+   654→            {state.settings.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+   655→          </button>
+   656→        </div>
+   657→      </header>
+   658→
+   659→      {/* Main 4-Pane Body */}
+   660→      <div className="flex-1 flex min-h-0 overflow-hidden">
+   661→        {/* 1. Compact 48px Icon Rail */}
+   662→        <nav
+   663→          aria-label="Primary Workspace Rail"
+   664→          className="w-12 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col items-center justify-between py-2.5"
+   665→        >
+   666→          <div className="flex flex-col items-center gap-1.5">
+   667→            {PRIMARY_NAV_ITEMS.map((item) => {
+   668→              const active = activeModule === item.id;
+   669→              return (
+   670→                <button
+   671→                  key={item.id}
+   672→                  type="button"
+   673→                  onClick={() => handleNavigate(item.id)}
+   674→                  title={item.label}
+   675→                  aria-label={item.label}
+   676→                  className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+   677→                    active
+   678→                      ? 'bg-indigo-600 text-white'
+   679→                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
+   680→                  }`}
+   681→                >
+   682→                  {NAV_ICONS[item.icon]}
+   683→                </button>
+   684→              );
+   685→            })}
+   686→          </div>
+   687→
+   688→          <div className="flex flex-col items-center gap-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+   689→            {BOTTOM_NAV_ITEMS.map((item) => {
+   690→              const active = activeModule === item.id;
+   691→              return (
+   692→                <button
+   693→                  key={item.id}
+   694→                  type="button"
+   695→                  onClick={() => handleNavigate(item.id)}
+   696→                  title={item.label}
+   697→                  aria-label={item.label}
+   698→                  className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+   699→                    active
+   700→                      ? 'bg-indigo-600 text-white'
+   701→                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
+   702→                  }`}
+   703→                >
+   704→                  {NAV_ICONS[item.icon]}
+   705→                </button>
+   706→              );
+   707→            })}
+   708→          </div>
+   709→        </nav>
+   710→
+   711→        {/* 2. Collapsible Context Panel (~248px) */}
+   712→        {contextOpen && (
+   713→          <aside className="hidden md:flex w-[248px] shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 flex-col overflow-hidden">
+   714→            <div className="h-11 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+   715→              <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 capitalize">
+   716→                {activeModule}
+   717→              </span>
+   718→              <span className="text-[11px] font-mono text-slate-400">Context</span>
+   719→            </div>
+   720→            <div className="flex-1 overflow-y-auto p-3">{renderContextPanel()}</div>
+   721→          </aside>
+   722→        )}
+   723→
+   724→        {/* 3. Active Workspace + Toggleable Run Log Drawer */}
+   725→        <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+   726→          <main className="flex-1 overflow-y-auto min-h-0">
+   727→            <AnimatePresence mode="wait">
+   728→              <motion.div
+   729→                key={`${activeModule}-${activeModule === 'knowledge' ? knowledgeTab : 'base'}`}
+   730→                initial={{ opacity: 0, y: 4 }}
+   731→                animate={{ opacity: 1, y: 0 }}
+   732→                exit={{ opacity: 0, y: -4 }}
+   733→                transition={{ duration: 0.14 }}
+   734→                className="h-full"
+   735→              >
+   736→                {activeModule === 'home' && (
+   737→                  <HomeModule
+   738→                    state={state}
+   739→                    onNavigate={handleNavigate}
+   740→                    onToggleTask={handleToggleTask}
+   741→                    onCreateChat={() => handleCreateChat('new')}
+   742→                  />
+   743→                )}
+   744→                {activeModule === 'chat' && (
+   745→                  <ChatModule
+   746→                    state={state}
+   747→                    activeChatId={activeChatId}
+   748→                    onUpdateChat={handleUpdateChat}
+   749→                    onAddLog={addLog}
+   750→                    onNavigate={handleNavigate}
+   751→                    onCreateChat={(mode) => handleCreateChat(mode ?? 'new')}
+   752→                  />
+   753→                )}
+   754→                {activeModule === 'agents' && (
+   755→                  <AgentsModule
+   756→                    state={state}
+   757→                    selectedAgentId={selectedAgentId}
+   758→                    onSelectAgent={setSelectedAgentId}
+   759→                    onSaveAgent={handleSaveAgent}
+   760→                    onSaveMemoryNote={(title, content, tags) =>
+   761→                      handleAddBrainItem({
+   762→                        id: `brain-${Date.now()}`,
+   763→                        title,
+   764→                        folder: 'Memories',
+   765→                        projectId: null,
+   766→                        tags,
+   767→                        content,
+   768→                        backlinks: [],
+   769→                        updatedAt: new Date().toISOString(),
+   770→                        source: 'Agent Memory Promotion',
+   771→                      })
+   772→                    }
+   773→                    onAddLog={addLog}
+   774→                    onInspect={setInspectorTarget}
+   775→                  />
+   776→                )}
+   777→                {activeModule === 'knowledge' && (
+   778→                  <KnowledgeModule
+   779→                    state={state}
+   780→                    activeTab={knowledgeTab}
+   781→                    onTabChange={setKnowledgeTab}
+   782→                    selectedBrainId={selectedBrainId}
+   783→                    onSelectBrain={setSelectedBrainId}
+   784→                    selectedWikiId={selectedWikiId}
+   785→                    onSelectWiki={setSelectedWikiId}
+   786→                    onAddBrainItem={handleAddBrainItem}
+   787→                    onUpdateBrainItem={handleUpdateBrainItem}
+   788→                    onUpsertWikiPage={handleUpsertWikiPage}
+   789→                    onMergeGraph={handleMergeGraph}
+   790→                    onAddLog={addLog}
+   791→                    onInspect={setInspectorTarget}
+   792→                  />
+   793→                )}
+   794→                {activeModule === 'projects' && (
+   795→                  <ProjectsModule
+   796→                    state={state}
+   797→                    selectedProjectId={selectedProjectId}
+   798→                    onSelectProject={setSelectedProjectId}
+   799→                    onCreateProject={handleCreateProject}
+   800→                    onToggleTask={handleToggleTask}
+   801→                    onAddTask={handleAddTask}
+   802→                    onNavigate={handleNavigate}
+   803→                    onStartProjectChat={(pid) => handleCreateChat('project', pid)}
+   804→                    onInspect={setInspectorTarget}
+   805→                  />
+   806→                )}
+   807→                {activeModule === 'workflows' && (
+   808→                  <WorkflowsModule
+   809→                    state={state}
+   810→                    onToggleWorkflow={handleToggleWorkflow}
+   811→                    onRunWorkflow={handleRunWorkflow}
+   812→                    onCreateWorkflow={handleCreateWorkflow}
+   813→                    onAddLog={addLog}
+   814→                    onInspect={setInspectorTarget}
+   815→                  />
+   816→                )}
+   817→                {activeModule === 'plugins' && (
+   818→                  <PluginsModule state={state} onTogglePlugin={handleTogglePlugin} />
+   819→                )}
+   820→                {activeModule === 'settings' && (
+   821→                  <SettingsModule
+   822→                    state={state}
+   823→                    onUpdateSettings={handleUpdateSettings}
+   824→                    onResetWorkspace={handleResetWorkspace}
+   825→                  />
+   826→                )}
+   827→              </motion.div>
+   828→            </AnimatePresence>
+   829→          </main>
+   830→
+   831→          {/* Toggleable Run Log / Terminal Drawer */}
+   832→          {runLogOpen && (
+   833→            <section className="h-44 shrink-0 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-col">
+   834→              <div className="px-4 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs shrink-0">
+   835→                <div className="flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200">
+   836→                  <Terminal className="w-3.5 h-3.5 text-slate-400" />
+   837→                  <span>Runtime Execution Log</span>
+   838→                  <span className="font-mono tabular-nums text-slate-400">({state.runLogs.length})</span>
+   839→                </div>
+   840→                <button
+   841→                  type="button"
+   842→                  onClick={() => setRunLogOpen(false)}
+   843→                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+   844→                  aria-label="Collapse Run Log"
+   845→                >
+   846→                  <ChevronDown className="w-3.5 h-3.5" />
+   847→                </button>
+   848→              </div>
+   849→              <div className="flex-1 overflow-y-auto px-4 py-2 font-mono text-xs space-y-1">
+   850→                {state.runLogs.map((entry) => (
+   851→                  <div key={entry.id} className="flex items-baseline gap-3">
+   852→                    <span className="text-slate-400 tabular-nums shrink-0">{entry.timestamp}</span>
+   853→                    <span
+   854→                      className={`w-16 shrink-0 ${
+   855→                        entry.level === 'error'
+   856→                          ? 'text-red-500'
+   857→                          : entry.level === 'warn'
+   858→                          ? 'text-amber-500'
+   859→                          : entry.level === 'success'
+   860→                          ? 'text-emerald-500'
+   861→                          : 'text-indigo-500'
+   862→                      }`}
+   863→                    >
+   864→                      {entry.source}
+   865→                    </span>
+   866→                    <span className="text-slate-800 dark:text-slate-200">{entry.message}</span>
+   867→                    {entry.detail && <span className="text-slate-400 truncate">— {entry.detail}</span>}
+   868→                  </div>
+   869→                ))}
+   870→              </div>
+   871→            </section>
+   872→          )}
+   873→        </div>
+   874→
+   875→        {/* 4. Collapsible Right Inspector */}
+   876→        {inspectorOpen && (
+   877→          <div className="fixed inset-y-12 right-0 z-30 h-[calc(100vh-3rem)] xl:relative xl:inset-y-auto xl:right-auto xl:z-auto xl:h-full">
+   878→            <BrowserToolsSidebar
+   879→              state={state}
+   880→              target={inspectorTarget}
+   881→              width={browserToolsWidth}
+   882→              onWidthChange={setBrowserToolsWidth}
+   883→              onClose={() => setInspectorOpen(false)}
+   884→              onSelectTarget={setInspectorTarget}
+   885→              onNavigate={handleNavigate}
+   886→            />
+   887→          </div>
+   888→        )}
+   889→      </div>
+   890→
+   891→      {/* Ctrl+K Command Bar */}
+   892→      <CommandPalette
+   893→        open={paletteOpen}
+   894→        onClose={() => setPaletteOpen(false)}
+   895→        state={state}
+   896→        onNavigate={handleNavigate}
+   897→        onCreateChat={() => handleCreateChat('new')}
+   898→        onToggleTheme={() =>
+   899→          handleUpdateSettings({ theme: state.settings.theme === 'dark' ? 'light' : 'dark' })
+   900→        }
+   901→        onToggleContext={() => setContextOpen((v) => !v)}
+   902→        onToggleInspector={() => setInspectorOpen((v) => !v)}
+   903→        onToggleRunLog={() => setRunLogOpen((v) => !v)}
+   904→      />
+   905→    </div>
+   906→  );
+   907→}
+   908→

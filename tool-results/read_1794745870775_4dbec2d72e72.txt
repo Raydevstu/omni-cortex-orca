@@ -1,0 +1,547 @@
+     1→   401→    try {
+     2→   402→      const raw = await fs.readFile(path.join(DIR, name, "SKILL.md"), "utf8");
+     3→   403→      out.push({ name, description: String(matter(raw).data.description ?? "").slice(0, 200) });
+     4→   404→    } catch { /* missing skill ignored */ }
+     5→   405→  }
+     6→   406→  return out;
+     7→   407→}
+     8→   408→
+     9→   409→registry.register({
+    10→   410→  name: "skill.load", description: "Load the full instructions of a skill by name.",
+    11→   411→  risk: "read", input: z.object({ name: z.string().regex(NAME) }),
+    12→   412→  run: async ({ name }) => {
+    13→   413→    const raw = await fs.readFile(path.join(DIR, name, "SKILL.md"), "utf8");
+    14→   414→    return matter(raw).content.slice(0, 20_000);
+    15→   415→  },
+    16→   416→});
+    17→   417→```
+    18→   418→
+    19→   419→The gate only lets an agent call `skill.load` if the tool is in its `tools`. The runtime also rejects any skill name that is not in `agent.skills`.
+    20→   420→
+    21→   421→### `src/lib/runtime/compact.ts`
+    22→   422→
+    23→   423→```ts
+    24→   424→import type { Msg } from "@/lib/providers/router";
+    25→   425→import { router } from "@/lib/providers";
+    26→   426→
+    27→   427→export const estimateTokens = (m: Msg[]) => Math.ceil(m.reduce((n, x) => n + x.content.length, 0) / 4);
+    28→   428→
+    29→   429→/** Keep system + first user message + last `keep` turns. Summarize the middle. */
+    30→   430→export async function compact(messages: Msg[], opts: { maxTokens: number; keep?: number; privacy: "local-only" | "any" }) {
+    31→   431→  if (estimateTokens(messages) <= opts.maxTokens) return { messages, compacted: false, usage: null };
+    32→   432→  const keep = opts.keep ?? 6;
+    33→   433→  const head = messages.slice(0, 2);
+    34→   434→  const tail = messages.slice(-keep);
+    35→   435→  const middle = messages.slice(2, messages.length - keep);
+    36→   436→  if (middle.length === 0) return { messages, compacted: false, usage: null };
+    37→   437→  const r = await router.chat(
+    38→   438→    { task: "summarize", privacy: opts.privacy },
+    39→   439→    [
+    40→   440→      { role: "system", content: "Summarize this agent transcript. Keep: decisions, facts found, tool results that matter, open questions. Under 300 words." },
+    41→   441→      { role: "user", content: middle.map((m) => `${m.role}: ${m.content.slice(0, 2000)}`).join("\n") },
+    42→   442→    ]
+    43→   443→  );
+    44→   444→  return {
+    45→   445→    messages: [...head, { role: "user" as const, content: `[Summary of earlier steps]\n${r.text}` }, ...tail],
+    46→   446→    compacted: true, usage: r,
+    47→   447→  };
+    48→   448→}
+    49→   449→```
+    50→   450→
+    51→   451→## Step 5: Runtime
+    52→   452→
+    53→   453→### `src/lib/runtime/types.ts`
+    54→   454→
+    55→   455→```ts
+    56→   456→import { z } from "zod";
+    57→   457→
+    58→   458→export type RunnableAgent = {
+    59→   459→  id: string; name: string; systemPrompt: string;
+    60→   460→  provider: string; model: string; fallbackModels: string[];
+    61→   461→  tools: string[]; skills: string[]; mcpServers: string[];
+    62→   462→  permissions: { fs: "none" | "read-only" | "project-only"; network: boolean; shell: "deny" | "ask" | "allow" };
+    63→   463→  delegation: { canSpawn: boolean; maxDepth: number; maxConcurrent: number; allowed: string[] };
+    64→   464→  memory: { read: string[]; write: string[] };
+    65→   465→  budget: { maxTokensPerRun: number; maxCostUsd: number; maxSteps?: number };
+    66→   466→  requirePlanApproval?: boolean;
+    67→   467→  acceptance?: string;           // criteria for the judge
+    68→   468→  privacy?: "local-only" | "any";
+    69→   469→};
+    70→   470→
+    71→   471→export const ModelAction = z.discriminatedUnion("action", [
+    72→   472→  z.object({ action: z.literal("tool"), tool: z.string(), args: z.record(z.any()).default({}) }),
+    73→   473→  z.object({ action: z.literal("delegate"), agentId: z.string(), task: z.string().max(4000) }),
+    74→   474→  z.object({ action: z.literal("final"), result: z.string().max(100_000) }),
+    75→   475→]);
+    76→   476→export type ModelAction = z.infer<typeof ModelAction>;
+    77→   477→```
+    78→   478→
+    79→   479→`loadRunnableAgent(agentId)` is the function from my AgentDefinition v2 files. It must load by id from the database and verify the agent is approved. Import it in the runtime below.
+    80→   480→
+    81→   481→### `src/lib/runtime/runtime.ts`
+    82→   482→
+    83→   483→```ts
+    84→   484→import { db } from "@/lib/db";
+    85→   485→import { router } from "@/lib/providers";
+    86→   486→import type { Msg } from "@/lib/providers/router";
+    87→   487→import { registry } from "@/lib/tools/registry";
+    88→   488→import { decide, audit } from "@/lib/tools/gate";
+    89→   489→import { compileInstructions } from "@/lib/instructions/compile";
+    90→   490→import { skillCatalog } from "@/lib/skills/skills";
+    91→   491→import { compact } from "./compact";
+    92→   492→import { ModelAction, type RunnableAgent } from "./types";
+    93→   493→import { loadRunnableAgent } from "@/lib/agents/load"; // from AgentDefinition v2 files; must verify approval
+    94→   494→
+    95→   495→const HARD_MAX_STEPS = 40;
+    96→   496→const GLOBAL_MAX_DEPTH = 3;
+    97→   497→const MAX_JUDGE_ROUNDS = 2;
+    98→   498→
+    99→   499→type State = { pending?: { tool: string; args: Record<string, unknown>; stepIdx: number }; judgeRounds?: number };
+   100→   500→const getState = (r: { stateJson: string }): State => JSON.parse(r.stateJson || "{}");
+   101→   501→
+   102→   502→async function addStep(runId: string, idx: number, d: {
+   103→   503→  kind: string; name?: string; input: unknown; output: unknown; decision?: string;
+   104→   504→  tokens?: number; costUsd?: number; latencyMs?: number;
+   105→   505→}) {
+   106→   506→  await db.runStep.create({ data: {
+   107→   507→    runId, idx, kind: d.kind, name: d.name, decision: d.decision,
+   108→   508→    inputJson: JSON.stringify(d.input), outputJson: JSON.stringify(d.output),
+   109→   509→    tokens: d.tokens ?? 0, costUsd: d.costUsd ?? 0, latencyMs: d.latencyMs ?? 0,
+   110→   510→  }});
+   111→   511→}
+   112→   512→
+   113→   513→/** Start a run. Only agentId + task cross the API boundary. */
+   114→   514→export async function startRun(input: { agentId: string; task: string; projectId?: string | null; parentRunId?: string; depth?: number; budgetOverride?: Partial<RunnableAgent["budget"]> }) {
+   115→   515→  const agent = await loadRunnableAgent(input.agentId);
+   116→   516→  const depth = input.depth ?? 0;
+   117→   517→  if (depth > Math.min(agent.delegation.maxDepth + (input.parentRunId ? 1 : 0), GLOBAL_MAX_DEPTH + 1)) throw new Error("depth limit");
+   118→   518→  const budget = { ...agent.budget, ...input.budgetOverride };
+   119→   519→  const run = await db.agentRun.create({ data: {
+   120→   520→    agentId: agent.id, task: input.task.slice(0, 8000), depth, parentRunId: input.parentRunId,
+   121→   521→    status: agent.requirePlanApproval ? "planning" : "running", budgetJson: JSON.stringify(budget),
+   122→   522→    stateJson: JSON.stringify({ projectId: input.projectId ?? null }),
+   123→   523→  }});
+   124→   524→  return run.id;
+   125→   525→}
+   126→   526→
+   127→   527→/** Drive a run until it finishes or needs a human. Safe to call again to resume. */
+   128→   528→export async function advance(runId: string): Promise<void> {
+   129→   529→  // claim: prevent two workers advancing the same run
+   130→   530→  const claimed = await db.agentRun.updateMany({
+   131→   531→    where: { id: runId, status: { in: ["planning", "running"] } },
+   132→   532→    data: { updatedAt: new Date() },
+   133→   533→  });
+   134→   534→  if (claimed.count === 0) return;
+   135→   535→
+   136→   536→  const run = await db.agentRun.findUniqueOrThrow({ where: { id: runId }, include: { steps: { orderBy: { idx: "asc" } } } });
+   137→   537→  const agent = await loadRunnableAgent(run.agentId);
+   138→   538→  const budget = JSON.parse(run.budgetJson) as RunnableAgent["budget"];
+   139→   539→  const projectId = (JSON.parse(run.stateJson).projectId ?? null) as string | null;
+   140→   540→  const ctx = { runId, agentId: agent.id, projectId };
+   141→   541→  const privacy = agent.privacy ?? "any";
+   142→   542→  const route = (task: "plan" | "act" | "judge") => ({
+   143→   543→    task, privacy,
+   144→   544→    preferred: { provider: agent.provider, model: agent.model },
+   145→   545→    fallbacks: agent.fallbackModels.map((m) => { const [provider, ...rest] = m.split("/"); return { provider, model: rest.join("/") }; }),
+   146→   546→  });
+   147→   547→
+   148→   548→  const fail = async (error: string) =>
+   149→   549→    db.agentRun.update({ where: { id: runId }, data: { status: "failed", error } });
+   150→   550→
+   151→   551→  // ---- PLAN phase
+   152→   552→  if (run.status === "planning") {
+   153→   553→    const inst = await compileInstructions({ projectId, agentPrompt: agent.systemPrompt });
+   154→   554→    const r = await router.chat(route("plan"), [
+   155→   555→      { role: "system", content: inst.text },
+   156→   556→      { role: "user", content: `Task: ${run.task}\nWrite a short numbered plan. Tools available: ${agent.tools.join(", ")}. Do not execute anything.` },
+   157→   557→    ]);
+   158→   558→    await addStep(runId, run.steps.length, { kind: "plan", input: run.task, output: r.text, tokens: r.tokensIn + r.tokensOut, costUsd: r.costUsd });
+   159→   559→    await db.agentRun.update({ where: { id: runId }, data: { plan: r.text, status: "awaiting_plan",
+   160→   560→      tokensUsed: { increment: r.tokensIn + r.tokensOut }, costUsd: { increment: r.costUsd } } });
+   161→   561→    return;
+   162→   562→  }
+   163→   563→
+   164→   564→  // ---- ACT loop
+   165→   565→  const inst = await compileInstructions({ projectId, agentPrompt: agent.systemPrompt });
+   166→   566→  const skills = await skillCatalog(agent.skills);
+   167→   567→  const toolDocs = agent.tools
+   168→   568→    .map((n) => registry.get(n)).filter(Boolean)
+   169→   569→    .map((t) => `- ${t!.name}: ${t!.description} args=${JSON.stringify(Object.keys((t!.input as any).shape ?? {}))}`).join("\n");
+   170→   570→
+   171→   571→  const system = `${inst.text}
+   172→   572→
+   173→   573→You act in a loop. Reply with ONE JSON object per turn, no other text:
+   174→   574→{"action":"tool","tool":"<name>","args":{...}} | {"action":"delegate","agentId":"<id>","task":"..."} | {"action":"final","result":"..."}
+   175→   575→Tools:
+   176→   576→${toolDocs}
+   177→   577→${skills.length ? `Skills (load with skill.load):\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}` : ""}
+   178→   578→${run.plan ? `Approved plan:\n${run.plan}` : ""}`;
+   179→   579→
+   180→   580→  let messages: Msg[] = [{ role: "system", content: system }, { role: "user", content: run.task }];
+   181→   581→  for (const s of run.steps) {
+   182→   582→    if (s.kind === "model") messages.push({ role: "assistant", content: JSON.parse(s.outputJson) });
+   183→   583→    if (s.kind === "tool" || s.kind === "delegate") messages.push({ role: "user", content: `Tool result (${s.name}): ${JSON.stringify(JSON.parse(s.outputJson)).slice(0, 6000)}` });
+   184→   584→    if (s.kind === "judge") messages.push({ role: "user", content: `Reviewer feedback: ${JSON.parse(s.outputJson).feedback}` });
+   185→   585→  }
+   186→   586→
+   187→   587→  let idx = run.steps.length;
+   188→   588→  let tokens = run.tokensUsed, cost = run.costUsd;
+   189→   589→  const maxSteps = Math.min(budget.maxSteps ?? 25, HARD_MAX_STEPS);
+   190→   590→
+   191→   591→  while (true) {
+   192→   592→    if (idx >= maxSteps) return void (await fail("step limit"));
+   193→   593→    if (tokens >= budget.maxTokensPerRun) return void (await fail("token budget exceeded"));
+   194→   594→    if (cost >= budget.maxCostUsd) return void (await fail("cost budget exceeded"));
+   195→   595→
+   196→   596→    const c = await compact(messages, { maxTokens: 24_000, privacy });
+   197→   597→    if (c.compacted) {
+   198→   598→      messages = c.messages;
+   199→   599→      await addStep(runId, idx++, { kind: "compact", input: null, output: "context compacted", tokens: c.usage!.tokensIn + c.usage!.tokensOut, costUsd: c.usage!.costUsd });
+   200→   600→    }
+   201→   601→
+   202→   602→    const t0 = Date.now();
+   203→   603→    let r;
+   204→   604→    try { r = await router.chat(route("act"), messages, { json: true }); }
+   205→   605→    catch (e) { return void (await fail((e as Error).message)); }
+   206→   606→    tokens += r.tokensIn + r.tokensOut; cost += r.costUsd;
+   207→   607→    await addStep(runId, idx++, { kind: "model", name: r.model, input: null, output: r.text, tokens: r.tokensIn + r.tokensOut, costUsd: r.costUsd, latencyMs: Date.now() - t0 });
+   208→   608→    await db.agentRun.update({ where: { id: runId }, data: { tokensUsed: tokens, costUsd: cost } });
+   209→   609→    messages.push({ role: "assistant", content: r.text });
+   210→   610→
+   211→   611→    // structured output: validate, allow one repair retry
+   212→   612→    let act: ModelAction | null = null;
+   213→   613→    for (let attempt = 0; attempt < 2 && !act; attempt++) {
+   214→   614→      try { act = ModelAction.parse(JSON.parse(r.text)); }
+   215→   615→      catch {
+   216→   616→        if (attempt === 1) break;
+   217→   617→        messages.push({ role: "user", content: "Invalid format. Reply with exactly one valid JSON action object." });
+   218→   618→        r = await router.chat(route("act"), messages, { json: true });
+   219→   619→        tokens += r.tokensIn + r.tokensOut; cost += r.costUsd;
+   220→   620→        await addStep(runId, idx++, { kind: "model", name: r.model + " (repair)", input: null, output: r.text, tokens: r.tokensIn + r.tokensOut, costUsd: r.costUsd });
+   221→   621→        messages.push({ role: "assistant", content: r.text });
+   222→   622→      }
+   223→   623→    }
+   224→   624→    if (!act) return void (await fail("model produced invalid action twice"));
+   225→   625→
+   226→   626→    if (act.action === "final") {
+   227→   627→      // judge (max 2 rounds)
+   228→   628→      const st = getState(run);
+   229→   629→      const rounds = st.judgeRounds ?? 0;
+   230→   630→      if (agent.acceptance && rounds < MAX_JUDGE_ROUNDS) {
+   231→   631→        const jr = await router.chat(route("judge"), [
+   232→   632→          { role: "system", content: 'You review work against acceptance criteria. Reply JSON: {"pass":boolean,"feedback":string}.' },
+   233→   633→          { role: "user", content: `Criteria:\n${agent.acceptance}\n\nTask:\n${run.task}\n\nResult:\n${act.result}` },
+   234→   634→        ], { json: true });
+   235→   635→        tokens += jr.tokensIn + jr.tokensOut; cost += jr.costUsd;
+   236→   636→        let verdict = { pass: true, feedback: "" };
+   237→   637→        try { verdict = JSON.parse(jr.text); } catch { /* treat unparseable as pass; logged below */ }
+   238→   638→        await addStep(runId, idx++, { kind: "judge", input: null, output: verdict, tokens: jr.tokensIn + jr.tokensOut, costUsd: jr.costUsd });
+   239→   639→        if (!verdict.pass) {
+   240→   640→          await db.agentRun.update({ where: { id: runId }, data: { stateJson: JSON.stringify({ ...st, judgeRounds: rounds + 1, projectId }) } });
+   241→   641→          messages.push({ role: "user", content: `Reviewer feedback: ${verdict.feedback}. Revise and reply with a new final action.` });
+   242→   642→          run.stateJson = JSON.stringify({ ...st, judgeRounds: rounds + 1, projectId });
+   243→   643→          continue;
+   244→   644→        }
+   245→   645→      }
+   246→   646→      await db.agentRun.update({ where: { id: runId }, data: { status: "succeeded", result: act.result, tokensUsed: tokens, costUsd: cost } });
+   247→   647→      return;
+   248→   648→    }
+   249→   649→
+   250→   650→    if (act.action === "delegate") {
+   251→   651→      const spawn = registry.get("agent.spawn") ?? null; // optional tool; gate on agent config instead
+   252→   652→      void spawn;
+   253→   653→      if (!agent.delegation.canSpawn) { messages.push({ role: "user", content: "Denied: spawning disabled." }); await addStep(runId, idx++, { kind: "delegate", name: act.agentId, input: act, output: { error: "spawning disabled" }, decision: "deny" }); continue; }
+   254→   654→      if (!agent.delegation.allowed.includes(act.agentId)) { messages.push({ role: "user", content: "Denied: agent not in allowed list." }); await addStep(runId, idx++, { kind: "delegate", name: act.agentId, input: act, output: { error: "not allowed" }, decision: "deny" }); continue; }
+   255→   655→      const active = await db.agentRun.count({ where: { parentRunId: runId, status: { in: ["running", "planning", "awaiting_tool", "awaiting_plan"] } } });
+   256→   656→      if (active >= agent.delegation.maxConcurrent || run.depth + 1 > agent.delegation.maxDepth) {
+   257→   657→        await addStep(runId, idx++, { kind: "delegate", name: act.agentId, input: act, output: { error: "limit" }, decision: "deny" });
+   258→   658→        messages.push({ role: "user", content: "Denied: delegation limit." }); continue;
+   259→   659→      }
+   260→   660→      // child gets at most half of the remaining budget
+   261→   661→      const childBudget = { maxTokensPerRun: Math.floor((budget.maxTokensPerRun - tokens) / 2), maxCostUsd: (budget.maxCostUsd - cost) / 2 };
+   262→   662→      const childId = await startRun({ agentId: act.agentId, task: act.task, projectId, parentRunId: runId, depth: run.depth + 1, budgetOverride: childBudget });
+   263→   663→      await advance(childId);
+   264→   664→      const child = await db.agentRun.findUniqueOrThrow({ where: { id: childId } });
+   265→   665→      tokens += child.tokensUsed; cost += child.costUsd;
+   266→   666→      // parent sees only the summary, never the child's transcript
+   267→   667→      const summary = { status: child.status, result: child.result?.slice(0, 4000) ?? null, error: child.error };
+   268→   668→      await addStep(runId, idx++, { kind: "delegate", name: act.agentId, input: act, output: summary, decision: "allow", tokens: child.tokensUsed, costUsd: child.costUsd });
+   269→   669→      messages.push({ role: "user", content: `Tool result (${act.agentId}): ${JSON.stringify(summary)}` });
+   270→   670→      continue;
+   271→   671→    }
+   272→   672→
+   273→   673→    // ---- TOOL call
+   274→   674→    const tool = registry.get(act.tool);
+   275→   675→    if (!tool) { messages.push({ role: "user", content: `Unknown tool ${act.tool}.` }); await addStep(runId, idx++, { kind: "tool", name: act.tool, input: act.args, output: { error: "unknown tool" }, decision: "deny" }); continue; }
+   276→   676→    if (tool.name === "skill.load" && !agent.skills.includes(String((act.args as any).name))) {
+   277→   677→      messages.push({ role: "user", content: "Skill not granted." }); continue;
+   278→   678→    }
+   279→   679→    const parsed = tool.input.safeParse(act.args);
+   280→   680→    if (!parsed.success) { const e = parsed.error.issues.map((i) => i.message).join("; "); messages.push({ role: "user", content: `Bad args: ${e}` }); await addStep(runId, idx++, { kind: "tool", name: tool.name, input: act.args, output: { error: e } }); continue; }
+   281→   681→
+   282→   682→    const d = decide(agent, tool);
+   283→   683→    await audit(runId, agent.id, tool.name, d, parsed.data);
+   284→   684→    if (d.decision === "deny") {
+   285→   685→      await addStep(runId, idx++, { kind: "tool", name: tool.name, input: parsed.data, output: { error: d.reason }, decision: "deny" });
+   286→   686→      messages.push({ role: "user", content: `Denied: ${d.reason}` }); continue;
+   287→   687→    }
+   288→   688→    if (d.decision === "ask") {
+   289→   689→      // pause: durable state, human decides
+   290→   690→      await addStep(runId, idx, { kind: "tool", name: tool.name, input: parsed.data, output: { pending: true }, decision: "ask" });
+   291→   691→      await db.agentRun.update({ where: { id: runId }, data: { status: "awaiting_tool",
+   292→   692→        stateJson: JSON.stringify({ ...getState(run), projectId, pending: { tool: tool.name, args: parsed.data, stepIdx: idx } }) } });
+   293→   693→      return;
+   294→   694→    }
+   295→   695→    const out = await executeTool(tool.name, parsed.data, ctx, idx);
+   296→   696→    await addStep(runId, idx++, { kind: "tool", name: tool.name, input: parsed.data, output: out, decision: "allow" });
+   297→   697→    messages.push({ role: "user", content: `Tool result (${tool.name}): ${JSON.stringify(out).slice(0, 6000)}` });
+   298→   698→  }
+   299→   699→}
+   300→   700→
+   301→   701→async function executeTool(name: string, args: any, ctx: { runId: string; agentId: string; projectId?: string | null }, stepIdx: number) {
+   302→   702→  const tool = registry.get(name)!;
+   303→   703→  try {
+   304→   704→    if (tool.snapshot) {
+   305→   705→      const snap = await tool.snapshot(args, ctx);
+   306→   706→      if (snap) await db.checkpoint.create({ data: { runId: ctx.runId, stepIdx, tool: name, targetId: snap.targetId, beforeJson: JSON.stringify(snap.before) } });
+   307→   707→    }
+   308→   708→    return await tool.run(args, ctx);
+   309→   709→  } catch (e) { return { error: (e as Error).message }; }
+   310→   710→}
+   311→   711→
+   312→   712→/** Human approves/rejects the plan. */
+   313→   713→export async function resolvePlan(runId: string, approve: boolean, editedPlan?: string) {
+   314→   714→  const run = await db.agentRun.findUniqueOrThrow({ where: { id: runId } });
+   315→   715→  if (run.status !== "awaiting_plan") throw new Error("not awaiting plan");
+   316→   716→  if (!approve) { await db.agentRun.update({ where: { id: runId }, data: { status: "cancelled" } }); return; }
+   317→   717→  await db.agentRun.update({ where: { id: runId }, data: { status: "running", plan: (editedPlan ?? run.plan ?? "").slice(0, 8000) } });
+   318→   718→  await advance(runId);
+   319→   719→}
+   320→   720→
+   321→   721→/** Human approves/rejects a pending tool call. Re-checks the gate server-side. */
+   322→   722→export async function resolveTool(runId: string, approve: boolean) {
+   323→   723→  const run = await db.agentRun.findUniqueOrThrow({ where: { id: runId } });
+   324→   724→  if (run.status !== "awaiting_tool") throw new Error("not awaiting tool");
+   325→   725→  const st = getState(run); const p = st.pending; if (!p) throw new Error("no pending call");
+   326→   726→  const agent = await loadRunnableAgent(run.agentId);
+   327→   727→  const tool = registry.get(p.tool)!;
+   328→   728→  const ctx = { runId, agentId: agent.id, projectId: (st as any).projectId ?? null };
+   329→   729→  let output: unknown = { error: "rejected by user" };
+   330→   730→  if (approve) {
+   331→   731→    const d = decide(agent, tool, { preApproved: true });
+   332→   732→    await audit(runId, agent.id, tool.name, d, p.args);
+   333→   733→    output = d.decision === "allow" ? await executeTool(tool.name, p.args, ctx, p.stepIdx) : { error: d.reason };
+   334→   734→  }
+   335→   735→  // replace the pending step with the real result
+   336→   736→  await db.runStep.update({ where: { runId_idx: { runId, idx: p.stepIdx } }, data: { outputJson: JSON.stringify(output), decision: approve ? "allow" : "deny" } });
+   337→   737→  await db.agentRun.update({ where: { id: runId }, data: { status: "running", stateJson: JSON.stringify({ ...st, pending: undefined }) } });
+   338→   738→  await advance(runId);
+   339→   739→}
+   340→   740→
+   341→   741→export async function cancelRun(runId: string) {
+   342→   742→  await db.agentRun.updateMany({ where: { id: runId, status: { in: ["planning", "running", "awaiting_plan", "awaiting_tool"] } }, data: { status: "cancelled" } });
+   343→   743→}
+   344→   744→```
+   345→   745→
+   346→   746→Things to know about this file:
+   347→   747→- **Durability:** the model messages are rebuilt from `RunStep` rows. A restart or resume loses nothing.
+   348→   748→- **Pause and resume:** `awaiting_plan` and `awaiting_tool` are the pause states. Calling `advance` again resumes.
+   349→   749→- **Child budget:** a child gets at most half of the remaining budget, and the parent sees only its summary.
+   350→   750→- **Concurrency:** the `updateMany` claim is a light guard, not a real lock. On Postgres, use `SELECT ... FOR UPDATE SKIP LOCKED`. Calling `advance` in a request handler holds that request open for the whole run, so call it from your job runner in production.
+   351→   751→- **`agent.spawn` lines:** these are leftovers from an earlier design. Delete the two lines that reference `spawn`.
+   352→   752→
+   353→   753→## Step 6: Checkpoints and undo
+   354→   754→
+   355→   755→`src/lib/runtime/undo.ts`:
+   356→   756→
+   357→   757→```ts
+   358→   758→import { db } from "@/lib/db";
+   359→   759→import { setKnowledgePort } from "@/lib/tools/builtin";
+   360→   760→import type { KnowledgePort } from "@/lib/tools/builtin";
+   361→   761→
+   362→   762→let kp: KnowledgePort | null = null;
+   363→   763→export const bindUndoPort = (p: KnowledgePort) => { kp = p; setKnowledgePort(p); };
+   364→   764→
+   365→   765→/** Roll back all checkpoints for a run, newest first. */
+   366→   766→export async function undoRun(runId: string) {
+   367→   767→  if (!kp) throw new Error("port not bound");
+   368→   768→  const cps = await db.checkpoint.findMany({ where: { runId, restoredAt: null }, orderBy: { stepIdx: "desc" } });
+   369→   769→  const restored: string[] = [];
+   370→   770→  for (const cp of cps) {
+   371→   771→    if (cp.tool === "brain.update") await kp.updateNote(cp.targetId, JSON.parse(cp.beforeJson));
+   372→   772→    await db.checkpoint.update({ where: { id: cp.id }, data: { restoredAt: new Date() } });
+   373→   773→    restored.push(cp.targetId);
+   374→   774→  }
+   375→   775→  return { restored };
+   376→   776→}
+   377→   777→```
+   378→   778→
+   379→   779→To make a new write tool undoable, add a `snapshot` function to it and a branch for it in `undoRun`.
+   380→   780→
+   381→   781→## Step 7: MCP
+   382→   782→
+   383→   783→### Server: `src/mcp/server.ts`
+   384→   784→
+   385→   785→This server is read-only. Run it with `npx tsx src/mcp/server.ts`.
+   386→   786→
+   387→   787→```ts
+   388→   788→import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+   389→   789→import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+   390→   790→import { z } from "zod";
+   391→   791→import { port } from "./port"; // your KnowledgePort implementation, exported here
+   392→   792→
+   393→   793→const server = new McpServer({ name: "cortex-brain", version: "0.1.0" });
+   394→   794→
+   395→   795→server.tool("brain_search", "Search the Cortex second brain",
+   396→   796→  { query: z.string().min(1).max(300), k: z.number().int().min(1).max(10).default(5) },
+   397→   797→  async ({ query, k }) => ({ content: [{ type: "text", text: JSON.stringify(await port.search(query, k)) }] }));
+   398→   798→
+   399→   799→server.tool("brain_get", "Read a note by id",
+   400→   800→  { id: z.string().max(100) },
+   401→   801→  async ({ id }) => ({ content: [{ type: "text", text: JSON.stringify(await port.getNote(id)) }] }));
+   402→   802→
+   403→   803→// NO write tools in v0. Add them later behind the same permission gate and an approval queue.
+   404→   804→await server.connect(new StdioServerTransport());
+   405→   805→```
+   406→   806→
+   407→   807→Over stdio the server inherits your local user's access. Never expose it over HTTP without authentication.
+   408→   808→
+   409→   809→### Client: `src/lib/mcp/client.ts`
+   410→   810→
+   411→   811→```ts
+   412→   812→import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+   413→   813→import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+   414→   814→import { z } from "zod";
+   415→   815→import { registry } from "@/lib/tools/registry";
+   416→   816→
+   417→   817→// Servers are SERVER-SIDE config only. Never accept a command from the browser.
+   418→   818→const SERVERS: Record<string, { command: string; args: string[] }> = JSON.parse(process.env.CORTEX_MCP_SERVERS ?? "{}");
+   419→   819→
+   420→   820→export async function connectMcp(name: string) {
+   421→   821→  const cfg = SERVERS[name];
+   422→   822→  if (!cfg) throw new Error(`MCP server '${name}' not configured`);
+   423→   823→  const client = new Client({ name: "cortex", version: "0.1.0" });
+   424→   824→  await client.connect(new StdioClientTransport({ command: cfg.command, args: cfg.args }));
+   425→   825→  const { tools } = await client.listTools();
+   426→   826→  for (const t of tools) {
+   427→   827→    registry.register({
+   428→   828→      name: `mcp.${name}.${t.name}`,
+   429→   829→      description: (t.description ?? "").slice(0, 300),
+   430→   830→      risk: "network",                     // unknown external tool: treat as needing approval
+   431→   831→      input: z.record(z.any()),
+   432→   832→      run: async (args) => (await client.callTool({ name: t.name, arguments: args })).content,
+   433→   833→    });
+   434→   834→  }
+   435→   835→  return client;
+   436→   836→}
+   437→   837→```
+   438→   838→
+   439→   839→Every MCP tool is registered as `network` risk. That makes it need approval and requires `permissions.network` on the agent. Only loosen this per tool, and only after you've reviewed that tool.
+   440→   840→
+   441→   841→## Step 8: API routes
+   442→   842→
+   443→   843→Every route calls `requireOwner` first. Replace the import with OBA's real auth function.
+   444→   844→
+   445→   845→`src/app/api/runs/route.ts`:
+   446→   846→```ts
+   447→   847→import { NextResponse } from "next/server";
+   448→   848→import { z } from "zod";
+   449→   849→import { requireOwner } from "@/lib/auth";
+   450→   850→import { startRun, advance } from "@/lib/runtime/runtime";
+   451→   851→
+   452→   852→const Body = z.object({ agentId: z.string().max(100), task: z.string().min(1).max(8000), projectId: z.string().max(64).nullish() });
+   453→   853→
+   454→   854→export async function POST(req: Request) {
+   455→   855→  const denied = await requireOwner(req); if (denied) return denied;
+   456→   856→  const b = Body.safeParse(await req.json().catch(() => null));
+   457→   857→  if (!b.success) return NextResponse.json({ error: "bad request" }, { status: 400 });
+   458→   858→  const id = await startRun(b.data);       // only agentId + task. Definition is loaded server-side.
+   459→   859→  void advance(id).catch(() => {});        // production: enqueue in your job runner instead
+   460→   860→  return NextResponse.json({ id });
+   461→   861→}
+   462→   862→```
+   463→   863→
+   464→   864→`src/app/api/runs/[id]/route.ts` (GET returns the run with steps, artifacts and checkpoints):
+   465→   865→```ts
+   466→   866→import { NextResponse } from "next/server";
+   467→   867→import { requireOwner } from "@/lib/auth";
+   468→   868→import { db } from "@/lib/db";
+   469→   869→export async function GET(req: Request, { params }: { params: { id: string } }) {
+   470→   870→  const denied = await requireOwner(req); if (denied) return denied;
+   471→   871→  const run = await db.agentRun.findUnique({ where: { id: params.id }, include: { steps: { orderBy: { idx: "asc" } }, artifacts: true, checkpoints: true } });
+   472→   872→  return run ? NextResponse.json(run) : NextResponse.json({ error: "not found" }, { status: 404 });
+   473→   873→}
+   474→   874→```
+   475→   875→
+   476→   876→`src/app/api/runs/[id]/action/route.ts`:
+   477→   877→```ts
+   478→   878→import { NextResponse } from "next/server";
+   479→   879→import { z } from "zod";
+   480→   880→import { requireOwner } from "@/lib/auth";
+   481→   881→import { resolvePlan, resolveTool, cancelRun } from "@/lib/runtime/runtime";
+   482→   882→import { undoRun } from "@/lib/runtime/undo";
+   483→   883→
+   484→   884→const Body = z.discriminatedUnion("type", [
+   485→   885→  z.object({ type: z.literal("plan"), approve: z.boolean(), editedPlan: z.string().max(8000).optional() }),
+   486→   886→  z.object({ type: z.literal("tool"), approve: z.boolean() }),
+   487→   887→  z.object({ type: z.literal("cancel") }),
+   488→   888→  z.object({ type: z.literal("undo") }),
+   489→   889→]);
+   490→   890→
+   491→   891→export async function POST(req: Request, { params }: { params: { id: string } }) {
+   492→   892→  const denied = await requireOwner(req); if (denied) return denied;
+   493→   893→  const b = Body.safeParse(await req.json().catch(() => null));
+   494→   894→  if (!b.success) return NextResponse.json({ error: "bad request" }, { status: 400 });
+   495→   895→  try {
+   496→   896→    if (b.data.type === "plan") await resolvePlan(params.id, b.data.approve, b.data.editedPlan);
+   497→   897→    else if (b.data.type === "tool") await resolveTool(params.id, b.data.approve);
+   498→   898→    else if (b.data.type === "cancel") await cancelRun(params.id);
+   499→   899→    else return NextResponse.json(await undoRun(params.id));
+   500→   900→    return NextResponse.json({ ok: true });
+   501→   901→  } catch (e) { return NextResponse.json({ error: (e as Error).message }, { status: 409 }); }
+   502→   902→}
+   503→   903→```
+   504→   904→
+   505→   905→Also register built-ins and the knowledge port once at server start (for example in `src/lib/runtime/boot.ts`, imported by your routes):
+   506→   906→
+   507→   907→```ts
+   508→   908→import "@/lib/tools/builtin"; import "@/lib/skills/skills";
+   509→   909→import { bindUndoPort } from "./undo"; import { port } from "@/mcp/port";
+   510→   910→bindUndoPort(port);
+   511→   911→```
+   512→   912→
+   513→   913→### UI to build (Gemini task)
+   514→   914→
+   515→   915→This part is mock-first, using the existing shell:
+   516→   916→
+   517→   917→| UI | Reads | Acts |
+   518→   918→|---|---|---|
+   519→   919→| Run-log panel (trace) | `GET /api/runs/:id`, polled every 1.5s | Shows steps, tokens, cost, decision and latency per step |
+   520→   920→| Plan approval card | Run with `status: awaiting_plan` | `POST action {type:"plan", approve, editedPlan}` |
+   521→   921→| Tool approval card | Run with `status: awaiting_tool` and the pending step | `POST action {type:"tool", approve}` |
+   522→   922→| Artifacts in the inspector | `run.artifacts`, grouped by `key`, version picker | None |
+   523→   923→| Undo button | `run.checkpoints` | `POST action {type:"undo"}` |
+   524→   924→| Ctrl+K | Add entries "Run agent X" and "Open run" | Calls `POST /api/runs` |
+   525→   925→
+   526→   926→## Verification, which you must do locally
+   527→   927→
+   528→   928→1. Run `npx prisma generate && npx tsc --noEmit`. Expect type errors on the seams (`loadRunnableAgent`, `requireOwner`, `port`). That's normal. Fix those first.
+   529→   929→2. Write `scripts/verify-runtime.ts` with a fake provider and check these:
+   530→   930→   - **Gate:** `decide` denies a tool that isn't in `agent.tools`, and asks for write, network and shell tools. Shell `deny` always denies.
+   531→   931→   - **Budgets:** a run fails at the token limit, the cost limit and the step limit.
+   532→   932→   - **Plan flow:** a `requirePlanApproval` agent stops at `awaiting_plan`. After approval it reaches `succeeded`.
+   533→   933→   - **Pause and resume:** a write call stops at `awaiting_tool`, and `resolveTool` resumes it. The checkpoint exists, and `undoRun` restores the note.
+   534→   934→   - **Delegation:** depth 0 refuses to spawn. A child's budget is no more than half of what the parent has left. The parent sees only the summary.
+   535→   935→   - **Judge:** it runs at most 2 rounds.
+   536→   936→   - **Resume:** kill the process mid-run, call `advance` again, and check that the run continues from its last step.
+   537→   937→3. Test the API with a missing cookie. Every route should answer 401 or 403.
+   538→   938→
+   539→   939→## Not done in this batch
+   540→   940→
+   541→   941→- Native Anthropic and Gemini adapters, which are only needed if you want their non-compatible features.
+   542→   942→- Streaming of tokens to the UI.
+   543→   943→- A proper job queue and locking.
+   544→   944→- MCP write tools and an HTTP transport with auth.
+   545→   945→- Evaluation sets for the retrieval and judge logic.
+   546→   946→
+   547→   947→Next, I'd write `loadRunnableAgent` against your `AgentDefinition` v2 Prisma models, because step 5 depends on it. Do you want that, or the `verify-runtime.ts` test file first?
