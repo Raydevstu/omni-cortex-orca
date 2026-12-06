@@ -1,0 +1,619 @@
+     1→'use client';
+     2→
+     3→import React, { useEffect, useMemo, useRef, useState } from 'react';
+     4→import Markdown from 'react-markdown';
+     5→import { motion, useReducedMotion } from 'motion/react';
+     6→import {
+     7→  Bot,
+     8→  BookOpen,
+     9→  Brain,
+    10→  ChevronDown,
+    11→  FileCode2,
+    12→  FolderKanban,
+    13→  GitBranch,
+    14→  Loader2,
+    15→  MessageSquare,
+    16→  Plus,
+    17→  Send,
+    18→  Sparkles,
+    19→  TriangleAlert,
+    20→  Users,
+    21→} from 'lucide-react';
+    22→import { AVAILABLE_MODELS } from '@/lib/seed-data';
+    23→import { retrieveHybridContext } from '@/lib/rag';
+    24→import type {
+    25→  ChatCitation,
+    26→  ChatMessage,
+    27→  ChatMode,
+    28→  ChatThread,
+    29→  CortexState,
+    30→  InspectorTarget,
+    31→  KnowledgeTab,
+    32→  ModuleId,
+    33→  RunLogEntry,
+    34→} from '@/lib/types';
+    35→import { Button, Card, Chip, EmptyState, Kbd, Segmented, cx } from '../ui';
+    36→
+    37→interface ChatModuleProps {
+    38→  state: CortexState;
+    39→  activeChatId: string;
+    40→  onUpdateChat: (chatId: string, updater: (prev: ChatThread) => ChatThread) => void;
+    41→  onAddLog: (entry: Omit<RunLogEntry, 'id' | 'timestamp'>) => void;
+    42→  onNavigate: (module: ModuleId, opts?: { knowledgeTab?: KnowledgeTab; inspector?: InspectorTarget }) => void;
+    43→  onCreateChat: (mode?: ChatMode) => void;
+    44→}
+    45→
+    46→const CHAT_MODES: Array<{ value: ChatMode; label: string; icon: React.ReactNode }> = [
+    47→  { value: 'new', label: 'Standard', icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} /> },
+    48→  { value: 'project', label: 'Project Chat', icon: <FolderKanban className="h-3.5 w-3.5" strokeWidth={1.75} /> },
+    49→  { value: 'multi-agent', label: 'Multi-Agent', icon: <Users className="h-3.5 w-3.5" strokeWidth={1.75} /> },
+    50→  { value: 'brain', label: 'Brain Chat', icon: <Brain className="h-3.5 w-3.5" strokeWidth={1.75} /> },
+    51→  { value: 'wiki', label: 'Wiki Chat', icon: <BookOpen className="h-3.5 w-3.5" strokeWidth={1.75} /> },
+    52→];
+    53→
+    54→const SUGGESTED_PROMPTS = [
+    55→  'How does our Hybrid RAG pipeline prevent project cross-talk?',
+    56→  'Summarize our safe subagent delegation limits',
+    57→  'Give me a hook for Episode 14 using our MCP notes',
+    58→];
+    59→
+    60→/* Compact native select styled to match inputClass, sized for the toolbar */
+    61→const selectClass =
+    62→  'w-full appearance-none rounded-lg border border-zinc-200 bg-white py-1.5 pl-2.5 pr-7 text-xs font-medium text-zinc-800 transition-[border-color,box-shadow] duration-150 hover:border-zinc-300 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-700 dark:focus:border-emerald-400';
+    63→
+    64→function formatTime(iso: string) {
+    65→  const d = new Date(iso);
+    66→  if (Number.isNaN(d.getTime())) return '';
+    67→  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    68→}
+    69→
+    70→function CitationIcon({ sourceType }: { sourceType: ChatCitation['sourceType'] }) {
+    71→  if (sourceType === 'brain') return <Brain className="h-3 w-3 shrink-0" strokeWidth={1.75} />;
+    72→  if (sourceType === 'wiki') return <FileCode2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />;
+    73→  return <GitBranch className="h-3 w-3 shrink-0" strokeWidth={1.75} />;
+    74→}
+    75→
+    76→export function ChatModule({
+    77→  state,
+    78→  activeChatId,
+    79→  onUpdateChat,
+    80→  onAddLog,
+    81→  onNavigate,
+    82→  onCreateChat,
+    83→}: ChatModuleProps) {
+    84→  const [input, setInput] = useState('');
+    85→  const [sending, setSending] = useState(false);
+    86→  const [useRag, setUseRag] = useState(true);
+    87→  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    88→  const endRef = useRef<HTMLDivElement>(null);
+    89→  const formRef = useRef<HTMLFormElement>(null);
+    90→  const textareaRef = useRef<HTMLTextAreaElement>(null);
+    91→  const reduced = useReducedMotion();
+    92→
+    93→  const chat = useMemo(
+    94→    () => state.chats.find((c) => c.id === activeChatId) ?? state.chats[0],
+    95→    [state.chats, activeChatId]
+    96→  );
+    97→
+    98→  /* Presentational only: auto-grow the composer textarea up to the max-h cap */
+    99→  useEffect(() => {
+   100→    const el = textareaRef.current;
+   101→    if (!el) return;
+   102→    el.style.height = 'auto';
+   103→    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+   104→  }, [input]);
+   105→
+   106→  if (!chat) {
+   107→    return (
+   108→      <div className="flex h-full flex-col items-center justify-center p-8">
+   109→        <EmptyState
+   110→          icon={<MessageSquare className="h-5 w-5" strokeWidth={1.75} />}
+   111→          title="No active chat thread."
+   112→          hint="Spin up a fresh conversation to put the router and agents to work."
+   113→          action={
+   114→            <Button variant="primary" onClick={() => onCreateChat('new')}>
+   115→              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+   116→              Start Conversation
+   117→            </Button>
+   118→          }
+   119→        />
+   120→      </div>
+   121→    );
+   122→  }
+   123→
+   124→  const activeAgent = state.agents.find((a) => a.id === chat.agentId) ?? state.agents[0];
+   125→  const activeProject = state.projects.find((p) => p.id === chat.projectId) ?? null;
+   126→  const modeLabel = CHAT_MODES.find((m) => m.value === chat.mode)?.label ?? 'Ready';
+   127→
+   128→  const handleSend = async (e: React.FormEvent) => {
+   129→    e.preventDefault();
+   130→    const trimmed = input.trim();
+   131→    if (!trimmed || sending) return;
+   132→
+   133→    setErrorMsg(null);
+   134→    const userMsg: ChatMessage = {
+   135→      id: `msg-${Date.now()}`,
+   136→      role: 'user',
+   137→      content: trimmed,
+   138→      timestamp: new Date().toISOString(),
+   139→    };
+   140→
+   141→    const nextTitle =
+   142→      chat.messages.length === 0 ? trimmed.slice(0, 48) + (trimmed.length > 48 ? '...' : '') : chat.title;
+   143→
+   144→    onUpdateChat(chat.id, (prev) => ({
+   145→      ...prev,
+   146→      title: nextTitle,
+   147→      updatedAt: new Date().toISOString(),
+   148→      messages: [...prev.messages, userMsg],
+   149→    }));
+   150→    setInput('');
+   151→    setSending(true);
+   152→
+   153→    // Hybrid RAG retrieval
+   154→    const rag = useRag
+   155→      ? retrieveHybridContext({
+   156→          query: trimmed,
+   157→          brainItems: state.brainItems,
+   158→          wikiPages: state.wikiPages,
+   159→          graphNodes: state.graphNodes,
+   160→          graphEdges: state.graphEdges,
+   161→          activeProjectId: chat.mode === 'project' ? chat.projectId : null,
+   162→          includeBrain: chat.mode !== 'wiki',
+   163→          includeWiki: chat.mode !== 'brain',
+   164→        })
+   165→      : { citations: [], contextPrompt: '' };
+   166→
+   167→    if (useRag && rag.citations.length > 0) {
+   168→      onAddLog({
+   169→        source: 'RAG',
+   170→        level: 'info',
+   171→        message: `Retrieved ${rag.citations.length} context source(s) for ${activeAgent?.name ?? 'Chat'}`,
+   172→        detail: rag.citations.map((c) => c.title).join(', '),
+   173→      });
+   174→    }
+   175→
+   176→    try {
+   177→      const multiAgentInstruction =
+   178→        chat.mode === 'multi-agent'
+   179→          ? `${activeAgent?.systemPrompt ?? ''}\n\nMULTI-AGENT MODE: Synthesize perspectives from Hermes (research), Architect (systems), and Grok (critique) before giving a unified recommendation.`
+   180→          : activeAgent?.systemPrompt;
+   181→
+   182→      const res = await fetch('/api/chat', {
+   183→        method: 'POST',
+   184→        headers: { 'Content-Type': 'application/json' },
+   185→        body: JSON.stringify({
+   186→          messages: [...chat.messages, userMsg].map((m) => ({ role: m.role, content: m.content })),
+   187→          mode: chat.mode,
+   188→          modelId: chat.modelId,
+   189→          agentName: chat.mode === 'multi-agent' ? 'Multi-Agent Council' : activeAgent?.name,
+   190→          agentSystemPrompt: multiAgentInstruction,
+   191→          projectName: activeProject?.name ?? null,
+   192→          ragContext: useRag ? rag.contextPrompt : '',
+   193→        }),
+   194→      });
+   195→
+   196→      const data = (await res.json()) as {
+   197→        reply?: string;
+   198→        routedVia?: string;
+   199→        latencyMs?: number;
+   200→        error?: string;
+   201→      };
+   202→
+   203→      if (!res.ok || !data.reply) {
+   204→        throw new Error(data.error || 'Chat request failed.');
+   205→      }
+   206→
+   207→      const assistantMsg: ChatMessage = {
+   208→        id: `msg-${Date.now() + 1}`,
+   209→        role: 'assistant',
+   210→        content: data.reply,
+   211→        timestamp: new Date().toISOString(),
+   212→        agentId: activeAgent?.id,
+   213→        agentName: chat.mode === 'multi-agent' ? 'Multi-Agent Council' : activeAgent?.name,
+   214→        modelLabel: data.routedVia ?? chat.modelId,
+   215→        citations: rag.citations,
+   216→        latencyMs: data.latencyMs,
+   217→      };
+   218→
+   219→      onUpdateChat(chat.id, (prev) => ({
+   220→        ...prev,
+   221→        updatedAt: new Date().toISOString(),
+   222→        messages: [...prev.messages, assistantMsg],
+   223→      }));
+   224→
+   225→      onAddLog({
+   226→        source: 'Router',
+   227→        level: 'success',
+   228→        message: `${data.routedVia ?? chat.modelId} responded in ${data.latencyMs ?? 0}ms`,
+   229→        detail: `${rag.citations.length} RAG citations attached`,
+   230→      });
+   231→    } catch (err) {
+   232→      const msg = err instanceof Error ? err.message : 'Unable to reach AI Router.';
+   233→      setErrorMsg(msg);
+   234→      onAddLog({
+   235→        source: 'Router',
+   236→        level: 'error',
+   237→        message: msg,
+   238→      });
+   239→    } finally {
+   240→      setSending(false);
+   241→      setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
+   242→    }
+   243→  };
+   244→
+   245→  /* Enter sends (matches the previous single-line input), Shift+Enter inserts a newline */
+   246→  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+   247→    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+   248→      e.preventDefault();
+   249→      formRef.current?.requestSubmit();
+   250→    }
+   251→  };
+   252→
+   253→  return (
+   254→    <div className="flex h-full flex-col">
+   255→      {/* Top Chat Toolbar: Mode Tabs + Model Selector + Agent Selector + Project Scope */}
+   256→      <motion.div
+   257→        initial={reduced ? false : { opacity: 0, y: 6 }}
+   258→        animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   259→        transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+   260→        className="flex shrink-0 flex-col gap-2.5 border-b border-zinc-200 bg-white px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/70 sm:px-6 lg:flex-row lg:items-center lg:justify-between"
+   261→      >
+   262→        <div className="relative -mx-1 -my-0.5 min-w-0 overflow-x-auto px-1 py-0.5">
+   263→          <Segmented
+   264→            items={CHAT_MODES}
+   265→            value={chat.mode}
+   266→            onChange={(mode) => onUpdateChat(chat.id, (prev) => ({ ...prev, mode }))}
+   267→            ariaLabel="Chat mode"
+   268→          />
+   269→          <span
+   270→            aria-hidden="true"
+   271→            className="pointer-events-none absolute inset-y-0 right-0 w-6 bg-gradient-to-l from-white to-transparent dark:from-zinc-900/70"
+   272→          />
+   273→        </div>
+   274→
+   275→        <div className="flex min-w-0 flex-wrap items-center gap-2">
+   276→          {/* Provider/Model Selector */}
+   277→          <div className="flex items-center gap-1.5">
+   278→            <span className="micro-label hidden sm:inline">Model</span>
+   279→            <span className="relative w-40 max-w-full">
+   280→              <select
+   281→                aria-label="Select Model"
+   282→                value={chat.modelId}
+   283→                onChange={(e) => onUpdateChat(chat.id, (prev) => ({ ...prev, modelId: e.target.value }))}
+   284→                className={selectClass}
+   285→              >
+   286→                {AVAILABLE_MODELS.map((m) => (
+   287→                  <option key={m.id} value={m.id}>
+   288→                    {m.providerLabel} · {m.label}
+   289→                  </option>
+   290→                ))}
+   291→              </select>
+   292→              <ChevronDown
+   293→                className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400"
+   294→                aria-hidden="true"
+   295→                strokeWidth={1.75}
+   296→              />
+   297→            </span>
+   298→          </div>
+   299→
+   300→          {/* Agent Persona Selector */}
+   301→          <div className="flex items-center gap-1.5">
+   302→            <span className="micro-label hidden sm:inline">Agent</span>
+   303→            <span className="relative w-28 max-w-full">
+   304→              <select
+   305→                aria-label="Select Agent"
+   306→                value={chat.agentId}
+   307→                onChange={(e) => onUpdateChat(chat.id, (prev) => ({ ...prev, agentId: e.target.value }))}
+   308→                className={selectClass}
+   309→              >
+   310→                {state.agents.map((a) => (
+   311→                  <option key={a.id} value={a.id}>
+   312→                    Agent: {a.name}
+   313→                  </option>
+   314→                ))}
+   315→              </select>
+   316→              <ChevronDown
+   317→                className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400"
+   318→                aria-hidden="true"
+   319→                strokeWidth={1.75}
+   320→              />
+   321→            </span>
+   322→          </div>
+   323→
+   324→          {/* Project Space Scope */}
+   325→          <div className="flex items-center gap-1.5">
+   326→            <span className="micro-label hidden sm:inline">Project</span>
+   327→            <span className="relative w-36 max-w-full">
+   328→              <select
+   329→                aria-label="Select Project Scope"
+   330→                value={chat.projectId ?? ''}
+   331→                onChange={(e) =>
+   332→                  onUpdateChat(chat.id, (prev) => ({ ...prev, projectId: e.target.value || null }))
+   333→                }
+   334→                className={selectClass}
+   335→              >
+   336→                <option value="">Global Scope</option>
+   337→                {state.projects.map((p) => (
+   338→                  <option key={p.id} value={p.id}>
+   339→                    Project: {p.name}
+   340→                  </option>
+   341→                ))}
+   342→              </select>
+   343→              <ChevronDown
+   344→                className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400"
+   345→                aria-hidden="true"
+   346→                strokeWidth={1.75}
+   347→              />
+   348→            </span>
+   349→          </div>
+   350→
+   351→          {/* RAG Toggle */}
+   352→          <button
+   353→            type="button"
+   354→            role="switch"
+   355→            aria-checked={useRag}
+   356→            onClick={() => setUseRag((v) => !v)}
+   357→            className={cx(
+   358→              'inline-flex h-[30px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70',
+   359→              useRag
+   360→                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:border-emerald-500/40 dark:bg-emerald-400/10 dark:text-emerald-300 dark:hover:bg-emerald-400/15'
+   361→                : 'border-zinc-200 bg-white text-zinc-500 hover:border-zinc-300 hover:text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:border-zinc-700 dark:hover:text-zinc-200'
+   362→            )}
+   363→          >
+   364→            <span
+   365→              aria-hidden="true"
+   366→              className={cx(
+   367→                'flex h-3.5 w-6 shrink-0 items-center rounded-full px-0.5 transition-colors duration-200',
+   368→                useRag ? 'justify-end bg-emerald-500' : 'justify-start bg-zinc-300 dark:bg-zinc-700'
+   369→              )}
+   370→            >
+   371→              <span className="h-2.5 w-2.5 rounded-full bg-white shadow-sm" />
+   372→            </span>
+   373→            <span className="micro-label">RAG</span>
+   374→            <span className={useRag ? 'text-emerald-600 dark:text-emerald-400' : 'text-zinc-400 dark:text-zinc-500'}>
+   375→              {useRag ? 'On' : 'Off'}
+   376→            </span>
+   377→          </button>
+   378→        </div>
+   379→      </motion.div>
+   380→
+   381→      {/* Messages Viewport */}
+   382→      <motion.div
+   383→        initial={reduced ? false : { opacity: 0, y: 6 }}
+   384→        animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   385→        transition={{ duration: 0.3, delay: 0.05, ease: [0.22, 1, 0.36, 1] }}
+   386→        className="min-h-0 flex-1 overflow-y-auto"
+   387→      >
+   388→        <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-6">
+   389→          {chat.messages.length === 0 ? (
+   390→            <div className="flex flex-col items-center pt-4">
+   391→              <div className="flex flex-wrap items-center justify-center gap-2">
+   392→                <Chip tone="accent" dot>
+   393→                  {activeAgent?.name ?? 'CORTEX'}
+   394→                </Chip>
+   395→                <Chip tone="outline">{modeLabel}</Chip>
+   396→              </div>
+   397→              <EmptyState
+   398→                icon={<MessageSquare className="h-5 w-5" strokeWidth={1.75} />}
+   399→                title="No messages yet"
+   400→                hint="Send a prompt to start the conversation."
+   401→              />
+   402→              <div className="mt-1 flex max-w-2xl flex-wrap justify-center gap-2 px-2">
+   403→                {SUGGESTED_PROMPTS.map((prompt) => (
+   404→                  <button
+   405→                    key={prompt}
+   406→                    type="button"
+   407→                    onClick={() => setInput(prompt)}
+   408→                    className="inline-flex max-w-full items-center rounded-full border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-600 transition-colors duration-150 hover:border-emerald-400/70 hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300 dark:hover:border-emerald-500/50 dark:hover:text-white"
+   409→                  >
+   410→                    <span className="truncate">{prompt}</span>
+   411→                  </button>
+   412→                ))}
+   413→              </div>
+   414→            </div>
+   415→          ) : (
+   416→            chat.messages.map((msg) => (
+   417→              <motion.div
+   418→                key={msg.id}
+   419→                initial={reduced ? false : { opacity: 0, y: 6 }}
+   420→                animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   421→                transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+   422→                className={msg.role === 'user' ? 'flex flex-col items-end' : 'flex flex-col items-start'}
+   423→              >
+   424→                {msg.role === 'user' ? (
+   425→                  <>
+   426→                    <div className="max-w-[80%] rounded-2xl rounded-br-md bg-emerald-600 px-4 py-2.5 text-sm break-words text-white shadow-sm">
+   427→                      <div className="prose prose-sm prose-invert max-w-none">
+   428→                        <Markdown>{msg.content}</Markdown>
+   429→                      </div>
+   430→                    </div>
+   431→                    <span className="data-mono mt-1 pr-1 text-[10px] text-zinc-400 dark:text-zinc-500">
+   432→                      {formatTime(msg.timestamp)}
+   433→                    </span>
+   434→                  </>
+   435→                ) : (
+   436→                  <div className="flex w-full items-start gap-3">
+   437→                    <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+   438→                      <Bot className="h-4 w-4" strokeWidth={1.75} />
+   439→                    </span>
+   440→                    <div className="min-w-0 flex-1">
+   441→                      {/* Agent header: name + routed model + latency + timestamp */}
+   442→                      <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+   443→                        <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+   444→                          {msg.agentName ?? 'Assistant'}
+   445→                        </span>
+   446→                        <Chip tone="neutral" className="data-mono">
+   447→                          {msg.modelLabel ?? chat.modelId}
+   448→                        </Chip>
+   449→                        {msg.latencyMs !== undefined && (
+   450→                          <Chip tone="neutral" className="data-mono">
+   451→                            {msg.latencyMs}ms
+   452→                          </Chip>
+   453→                        )}
+   454→                        <span className="data-mono text-[10px] text-zinc-400 dark:text-zinc-500">
+   455→                          {formatTime(msg.timestamp)}
+   456→                        </span>
+   457→                      </div>
+   458→                      <div className="rounded-2xl rounded-tl-md bg-zinc-100 px-4 py-3 break-words dark:bg-zinc-800/60">
+   459→                        <div className="prose prose-sm max-w-none dark:prose-invert">
+   460→                          <Markdown>{msg.content}</Markdown>
+   461→                        </div>
+   462→
+   463→                        {msg.citations && msg.citations.length > 0 && (
+   464→                          <div className="mt-3 border-t border-zinc-200/70 pt-2.5 dark:border-zinc-700/60">
+   465→                            <div className="micro-label mb-1.5">Sources</div>
+   466→                            <div className="flex flex-wrap gap-1.5">
+   467→                              {msg.citations.map((cit) => (
+   468→                                <button
+   469→                                  key={cit.id}
+   470→                                  type="button"
+   471→                                  onClick={() => {
+   472→                                    if (cit.sourceType === 'brain') {
+   473→                                      onNavigate('knowledge', {
+   474→                                        knowledgeTab: 'brain',
+   475→                                        inspector: { kind: 'brain', itemId: cit.id },
+   476→                                      });
+   477→                                    } else if (cit.sourceType === 'wiki') {
+   478→                                      onNavigate('knowledge', {
+   479→                                        knowledgeTab: 'wiki',
+   480→                                        inspector: { kind: 'wiki', pageId: cit.id },
+   481→                                      });
+   482→                                    } else {
+   483→                                      onNavigate('knowledge', {
+   484→                                        knowledgeTab: 'graph',
+   485→                                        inspector: { kind: 'node', nodeId: cit.id },
+   486→                                      });
+   487→                                    }
+   488→                                  }}
+   489→                                  className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white/70 px-2 py-0.5 text-[11px] font-medium text-zinc-600 transition-colors duration-150 hover:border-emerald-400/70 hover:text-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 dark:border-zinc-700 dark:bg-zinc-900/50 dark:text-zinc-300 dark:hover:border-emerald-500/50 dark:hover:text-emerald-300"
+   490→                                >
+   491→                                  <CitationIcon sourceType={cit.sourceType} />
+   492→                                  <span className="max-w-[180px] truncate">{cit.title}</span>
+   493→                                  <span className="data-mono text-[10px] text-zinc-400 dark:text-zinc-500">
+   494→                                    {cit.score.toFixed(2)}
+   495→                                  </span>
+   496→                                </button>
+   497→                              ))}
+   498→                            </div>
+   499→                          </div>
+   500→                        )}
+   501→                      </div>
+   502→                    </div>
+   503→                  </div>
+   504→                )}
+   505→              </motion.div>
+   506→            ))
+   507→          )}
+   508→
+   509→          {/* Typing / routing indicator */}
+   510→          {sending && (
+   511→            <motion.div
+   512→              initial={reduced ? false : { opacity: 0, y: 6 }}
+   513→              animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   514→              transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+   515→              className="flex items-start gap-3"
+   516→              aria-live="polite"
+   517→            >
+   518→              <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+   519→                <Bot className="h-4 w-4" strokeWidth={1.75} />
+   520→              </span>
+   521→              <div className="min-w-0">
+   522→                <div className="mb-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+   523→                  {activeAgent?.name ?? 'Assistant'}
+   524→                </div>
+   525→                <div className="inline-flex items-center gap-3 rounded-2xl rounded-tl-md bg-zinc-100 px-4 py-3 dark:bg-zinc-800/60">
+   526→                  <span className="flex items-center gap-1" aria-hidden="true">
+   527→                    {[0, 1, 2].map((i) => (
+   528→                      <motion.span
+   529→                        key={i}
+   530→                        className="h-1.5 w-1.5 rounded-full bg-zinc-400 dark:bg-zinc-500"
+   531→                        initial={false}
+   532→                        animate={reduced ? { opacity: 0.6 } : { opacity: [0.3, 1, 0.3] }}
+   533→                        transition={
+   534→                          reduced
+   535→                            ? { duration: 0.2 }
+   536→                            : { duration: 1, repeat: Infinity, delay: i * 0.18, ease: 'easeInOut' }
+   537→                        }
+   538→                      />
+   539→                    ))}
+   540→                  </span>
+   541→                  <span className="text-xs text-zinc-500 dark:text-zinc-400">
+   542→                    Routing request through {activeAgent?.name} and Knowledge Engine...
+   543→                  </span>
+   544→                </div>
+   545→              </div>
+   546→            </motion.div>
+   547→          )}
+   548→
+   549→          {errorMsg && (
+   550→            <motion.div
+   551→              initial={reduced ? false : { opacity: 0, y: 6 }}
+   552→              animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   553→              transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+   554→              role="alert"
+   555→              className="flex items-start gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2.5 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+   556→            >
+   557→              <TriangleAlert className="mt-px h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   558→              <span className="leading-relaxed">{errorMsg}</span>
+   559→            </motion.div>
+   560→          )}
+   561→          <div ref={endRef} />
+   562→        </div>
+   563→      </motion.div>
+   564→
+   565→      {/* Composer */}
+   566→      <motion.form
+   567→        ref={formRef}
+   568→        onSubmit={handleSend}
+   569→        initial={reduced ? false : { opacity: 0, y: 6 }}
+   570→        animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   571→        transition={{ duration: 0.3, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
+   572→        className="shrink-0 border-t border-zinc-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/70 sm:px-6"
+   573→      >
+   574→        <div className="mx-auto w-full max-w-3xl">
+   575→          <Card className="p-2 shadow-xs transition-[border-color,box-shadow] focus-within:border-emerald-500/60 focus-within:ring-2 focus-within:ring-emerald-500/15">
+   576→            <textarea
+   577→              ref={textareaRef}
+   578→              rows={1}
+   579→              value={input}
+   580→              onChange={(e) => setInput(e.target.value)}
+   581→              onKeyDown={handleTextareaKeyDown}
+   582→              placeholder={`Message ${activeAgent?.name ?? 'CORTEX'} (${activeProject ? activeProject.name : 'Global Workspace'})...`}
+   583→              className="max-h-40 w-full resize-none bg-transparent px-2.5 py-2 leading-6 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500"
+   584→            />
+   585→            <div className="flex items-center justify-between gap-2 px-1 pt-1 pb-0.5">
+   586→              <div className="hidden items-center gap-3 text-[11px] text-zinc-400 sm:flex dark:text-zinc-500">
+   587→                <span className="flex items-center gap-1.5">
+   588→                  <Kbd>Enter</Kbd>
+   589→                  <span>send</span>
+   590→                </span>
+   591→                <span className="flex items-center gap-1.5">
+   592→                  <Kbd>Shift</Kbd>
+   593→                  <span className="text-zinc-300 dark:text-zinc-600">+</span>
+   594→                  <Kbd>Enter</Kbd>
+   595→                  <span>newline</span>
+   596→                </span>
+   597→              </div>
+   598→              <Button
+   599→                type="submit"
+   600→                variant="primary"
+   601→                size="sm"
+   602→                disabled={sending || !input.trim()}
+   603→                className="min-w-[76px]"
+   604→              >
+   605→                {sending ? (
+   606→                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+   607→                ) : (
+   608→                  <Send className="h-3.5 w-3.5" strokeWidth={1.75} />
+   609→                )}
+   610→                {sending ? 'Sending' : 'Send'}
+   611→              </Button>
+   612→            </div>
+   613→          </Card>
+   614→        </div>
+   615→      </motion.form>
+   616→    </div>
+   617→  );
+   618→}
+   619→

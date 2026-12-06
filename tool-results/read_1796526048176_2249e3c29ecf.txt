@@ -1,0 +1,702 @@
+     1→'use client';
+     2→
+     3→import React, { useCallback, useEffect, useMemo, useState } from 'react';
+     4→import Markdown from 'react-markdown';
+     5→import {
+     6→  Bot,
+     7→  Check,
+     8→  Copy,
+     9→  Download,
+    10→  Loader2,
+    11→  Play,
+    12→  Plus,
+    13→  Shield,
+    14→  Upload,
+    15→  X,
+    16→} from 'lucide-react';
+    17→import { AVAILABLE_MODELS } from '@/lib/seed-data';
+    18→import { retrieveHybridContext } from '@/lib/rag';
+    19→import type { AgentDefinition, CortexState, InspectorTarget, ProviderId, RunLogEntry } from '@/lib/types';
+    20→import {
+    21→  detectIdConflict,
+    22→  diffPermissions,
+    23→  flagPromptSignals,
+    24→  parseImport,
+    25→  type IdConflictResult,
+    26→  type PermissionDiffItem,
+    27→} from './agents/importReview';
+    28→import { ImportReviewPanel } from './agents/ImportReviewPanel';
+    29→
+    30→interface AgentsModuleProps {
+    31→  state: CortexState;
+    32→  selectedAgentId: string;
+    33→  onSelectAgent: (agentId: string) => void;
+    34→  onSaveAgent: (agent: AgentDefinition) => void;
+    35→  onSaveMemoryNote: (title: string, content: string, tags: string[]) => void;
+    36→  onAddLog: (entry: Omit<RunLogEntry, 'id' | 'timestamp'>) => void;
+    37→  onInspect: (target: InspectorTarget) => void;
+    38→}
+    39→
+    40→export function AgentsModule({
+    41→  state,
+    42→  selectedAgentId,
+    43→  onSelectAgent,
+    44→  onSaveAgent,
+    45→  onSaveMemoryNote,
+    46→  onAddLog,
+    47→  onInspect,
+    48→}: AgentsModuleProps) {
+    49→  const [taskInput, setTaskInput] = useState('');
+    50→  const [running, setRunning] = useState(false);
+    51→  const [runResult, setRunResult] = useState<{
+    52→    agentName: string;
+    53→    routedVia: string;
+    54→    latencyMs: number;
+    55→    planSteps: string[];
+    56→    toolCallsUsed: string[];
+    57→    memoryNote: string;
+    58→    finalOutput: string;
+    59→  } | null>(null);
+    60→  const [runError, setRunError] = useState<string | null>(null);
+    61→  const [copiedId, setCopiedId] = useState<string | null>(null);
+    62→
+    63→  // Create / Import modal
+    64→  const [modalMode, setModalMode] = useState<'create' | 'import' | null>(null);
+    65→  const [draftName, setDraftName] = useState('');
+    66→  const [draftRole, setDraftRole] = useState('Research + Execution');
+    67→  const [draftDesc, setDraftDesc] = useState('');
+    68→  const [draftProvider, setDraftProvider] = useState<ProviderId>('gemini');
+    69→  const [draftModel, setDraftModel] = useState('gemini-4-hydrogen');
+    70→  const [draftPrompt, setDraftPrompt] = useState('');
+    71→  const [draftTools, setDraftTools] = useState('memory.read, wiki.read, web.search');
+    72→  const [importJson, setImportJson] = useState('');
+    73→  const [importErrors, setImportErrors] = useState<string[]>([]);
+    74→  const [importStep, setImportStep] = useState<'edit' | 'review'>('edit');
+    75→  const [pendingReview, setPendingReview] = useState<{
+    76→    agent: AgentDefinition;
+    77→    diffs: PermissionDiffItem[];
+    78→    conflict: IdConflictResult;
+    79→    promptWarnings: string[];
+    80→  } | null>(null);
+    81→  const [highRiskAck, setHighRiskAck] = useState(false);
+    82→  const [importedIds, setImportedIds] = useState<Set<string>>(() => new Set());
+    83→
+    84→  const closeModal = useCallback(() => {
+    85→    setModalMode(null);
+    86→    setImportStep('edit');
+    87→    setPendingReview(null);
+    88→    setImportJson('');
+    89→    setImportErrors([]);
+    90→    setHighRiskAck(false);
+    91→  }, []);
+    92→
+    93→  const handleBackToEdit = useCallback(() => {
+    94→    setImportStep('edit');
+    95→    setPendingReview(null);
+    96→    setHighRiskAck(false);
+    97→  }, []);
+    98→
+    99→  useEffect(() => {
+   100→    if (!modalMode) return;
+   101→    const onKeyDown = (e: KeyboardEvent) => {
+   102→      if (e.key !== 'Escape') return;
+   103→      e.preventDefault();
+   104→      if (modalMode === 'import' && importStep === 'review') {
+   105→        handleBackToEdit();
+   106→        return;
+   107→      }
+   108→      if (modalMode === 'import' && importStep === 'edit' && importJson.trim().length > 0) {
+   109→        if (!window.confirm('Discard pasted Agent JSON?')) {
+   110→          return;
+   111→        }
+   112→      }
+   113→      closeModal();
+   114→    };
+   115→    document.addEventListener('keydown', onKeyDown);
+   116→    return () => document.removeEventListener('keydown', onKeyDown);
+   117→  }, [modalMode, importStep, importJson, closeModal, handleBackToEdit]);
+   118→
+   119→  const selectedAgent = useMemo(
+   120→    () => state.agents.find((a) => a.id === selectedAgentId) ?? state.agents[0],
+   121→    [state.agents, selectedAgentId]
+   122→  );
+   123→
+   124→  const handleRunAgent = async (e: React.FormEvent) => {
+   125→    e.preventDefault();
+   126→    if (!selectedAgent || !taskInput.trim() || running) return;
+   127→    setRunning(true);
+   128→    setRunError(null);
+   129→
+   130→    const rag = retrieveHybridContext({
+   131→      query: taskInput,
+   132→      brainItems: state.brainItems,
+   133→      wikiPages: state.wikiPages,
+   134→      graphNodes: state.graphNodes,
+   135→      graphEdges: state.graphEdges,
+   136→      limit: 4,
+   137→    });
+   138→
+   139→    onAddLog({
+   140→      source: 'Agent',
+   141→      level: 'info',
+   142→      message: `Spawning ${selectedAgent.name} (${selectedAgent.protocol ?? 'native'})`,
+   143→      detail: `Budget cap: ${selectedAgent.budget.maxTokensPerRun.toLocaleString()} tok · $${selectedAgent.budget.maxCostUsd.toFixed(2)}`,
+   144→    });
+   145→
+   146→    try {
+   147→      // REAL APP: send only { agentId, task }. The server loads the
+   148→      // definition and enforces permissions. Never trust client-sent
+   149→      // systemPrompt/tools/budget.
+   150→      const res = await fetch('/api/agent-run', {
+   151→        method: 'POST',
+   152→        headers: { 'Content-Type': 'application/json' },
+   153→        body: JSON.stringify({
+   154→          agentName: selectedAgent.name,
+   155→          systemPrompt: selectedAgent.systemPrompt,
+   156→          model: selectedAgent.model,
+   157→          tools: selectedAgent.tools,
+   158→          delegationAllowed: selectedAgent.delegation.allowed,
+   159→          maxTokensPerRun: selectedAgent.budget.maxTokensPerRun,
+   160→          task: taskInput,
+   161→          ragContext: rag.contextPrompt,
+   162→        }),
+   163→      });
+   164→      const data = await res.json();
+   165→      if (!res.ok) throw new Error(data.error || 'Agent execution failed.');
+   166→
+   167→      setRunResult({
+   168→        agentName: selectedAgent.name,
+   169→        routedVia: data.routedVia,
+   170→        latencyMs: data.latencyMs,
+   171→        planSteps: data.planSteps,
+   172→        toolCallsUsed: data.toolCallsUsed,
+   173→        memoryNote: data.memoryNote,
+   174→        finalOutput: data.finalOutput,
+   175→      });
+   176→
+   177→      onAddLog({
+   178→        source: 'Agent',
+   179→        level: 'success',
+   180→        message: `${selectedAgent.name} completed run in ${data.latencyMs}ms`,
+   181→        detail: `Tools: ${data.toolCallsUsed?.join(', ') || 'none'}`,
+   182→      });
+   183→    } catch (err) {
+   184→      const msg = err instanceof Error ? err.message : 'Agent run failed.';
+   185→      setRunError(msg);
+   186→      onAddLog({ source: 'Agent', level: 'error', message: msg });
+   187→    } finally {
+   188→      setRunning(false);
+   189→    }
+   190→  };
+   191→
+   192→  const handleExportAgent = (agent: AgentDefinition) => {
+   193→    const blob = new Blob([JSON.stringify(agent, null, 2)], { type: 'application/json' });
+   194→    const url = URL.createObjectURL(blob);
+   195→    const a = document.createElement('a');
+   196→    a.href = url;
+   197→    a.download = `${agent.id}.agent.json`;
+   198→    a.click();
+   199→    URL.revokeObjectURL(url);
+   200→  };
+   201→
+   202→  const handleCopyJson = (agent: AgentDefinition) => {
+   203→    navigator.clipboard.writeText(JSON.stringify(agent, null, 2));
+   204→    setCopiedId(agent.id);
+   205→    setTimeout(() => setCopiedId(null), 1500);
+   206→  };
+   207→
+   208→  const handleCreateSubmit = (e: React.FormEvent) => {
+   209→    e.preventDefault();
+   210→    if (!draftName.trim()) return;
+   211→    const id = draftName
+   212→      .trim()
+   213→      .toLowerCase()
+   214→      .replace(/[^a-z0-9]+/g, '-');
+   215→    const newAgent: AgentDefinition = {
+   216→      id: `${id}-${Date.now().toString().slice(-4)}`,
+   217→      version: '1.0.0',
+   218→      name: draftName.trim(),
+   219→      description: draftDesc.trim() || 'Custom CORTEX agent preset.',
+   220→      roleTag: draftRole.trim() || 'Custom Agent',
+   221→      provider: draftProvider,
+   222→      model: draftModel,
+   223→      fallbackModels: ['gemini-3.1-flash-lite'],
+   224→      systemPrompt: draftPrompt.trim() || `You are ${draftName.trim()}, a specialist agent inside CORTEX Harness.`,
+   225→      skills: ['custom-workflow'],
+   226→      tools: draftTools
+   227→        .split(',')
+   228→        .map((t) => t.trim())
+   229→        .filter(Boolean),
+   230→      mcpServers: ['cortex-brain'],
+   231→      memory: { read: ['project', 'knowledge'], write: ['agent'] },
+   232→      delegation: { canSpawn: false, allowed: [], maxDepth: 0, maxConcurrent: 1 },
+   233→      budget: { maxTokensPerRun: 120000, maxCostUsd: 0.25 },
+   234→      permissions: { fs: 'read-only', network: false, shell: 'deny' },
+   235→      protocol: 'native',
+   236→    };
+   237→    onSaveAgent(newAgent);
+   238→    onSelectAgent(newAgent.id);
+   239→    onInspect({ kind: 'agent', agentId: newAgent.id });
+   240→    closeModal();
+   241→    setDraftName('');
+   242→    setDraftDesc('');
+   243→    setDraftPrompt('');
+   244→  };
+   245→
+   246→  const handleImportSubmit = (e: React.FormEvent) => {
+   247→    e.preventDefault();
+   248→    setImportErrors([]);
+   249→    const parsed = parseImport(importJson);
+   250→    if (!parsed.ok) {
+   251→      setImportErrors(parsed.errors);
+   252→      return;
+   253→    }
+   254→
+   255→    const conflict = detectIdConflict(parsed.agent.id, state.agents);
+   256→    const resolvedAgent: AgentDefinition = conflict.hasConflict
+   257→      ? { ...parsed.agent, id: conflict.resolvedId }
+   258→      : parsed.agent;
+   259→
+   260→    const diffs = diffPermissions(null, resolvedAgent);
+   261→    const promptWarnings = flagPromptSignals(resolvedAgent.systemPrompt);
+   262→
+   263→    setPendingReview({
+   264→      agent: resolvedAgent,
+   265→      diffs,
+   266→      conflict,
+   267→      promptWarnings,
+   268→    });
+   269→    setHighRiskAck(false);
+   270→    setImportStep('review');
+   271→  };
+   272→
+   273→  const handleApproveImport = () => {
+   274→    if (!pendingReview) return;
+   275→    const hasHighRisk = pendingReview.diffs.some((d) => d.risk === 'high');
+   276→    if (hasHighRisk && !highRiskAck) return;
+   277→
+   278→    onSaveAgent(pendingReview.agent);
+   279→    onSelectAgent(pendingReview.agent.id);
+   280→    setImportedIds((prev) => {
+   281→      const next = new Set(prev);
+   282→      next.add(pendingReview.agent.id);
+   283→      return next;
+   284→    });
+   285→    closeModal();
+   286→  };
+   287→
+   288→  return (
+   289→    <div className="p-6 max-w-6xl mx-auto space-y-6">
+   290→      {/* Header */}
+   291→      <div className="flex flex-wrap items-end justify-between gap-4">
+   292→        <div>
+   293→          <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
+   294→            Agent Runtime & Fleet
+   295→          </h1>
+   296→          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+   297→            One unified runtime driven by JSON AgentDefinitions with explicit budgets, delegation depth caps, and tool permissions.
+   298→          </p>
+   299→        </div>
+   300→        <div className="flex items-center gap-2 shrink-0">
+   301→          <button
+   302→            type="button"
+   303→            onClick={() => {
+   304→              setImportErrors([]);
+   305→              setImportStep('edit');
+   306→              setPendingReview(null);
+   307→              setHighRiskAck(false);
+   308→              setModalMode('import');
+   309→            }}
+   310→            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+   311→          >
+   312→            <Upload className="w-3.5 h-3.5" />
+   313→            Import JSON
+   314→          </button>
+   315→          <button
+   316→            type="button"
+   317→            onClick={() => setModalMode('create')}
+   318→            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 whitespace-nowrap"
+   319→          >
+   320→            <Plus className="w-3.5 h-3.5" />
+   321→            Create Agent
+   322→          </button>
+   323→        </div>
+   324→      </div>
+   325→
+   326→      {/* Fleet Grid */}
+   327→      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+   328→        {state.agents.map((agent) => {
+   329→          const active = selectedAgent?.id === agent.id;
+   330→          return (
+   331→            <button
+   332→              key={agent.id}
+   333→              type="button"
+   334→              onClick={() => {
+   335→                onSelectAgent(agent.id);
+   336→                onInspect({ kind: 'agent', agentId: agent.id });
+   337→              }}
+   338→              className={`p-4 rounded-xl border text-left transition-colors ${
+   339→                active
+   340→                  ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+   341→                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-slate-300 dark:hover:border-slate-700'
+   342→              }`}
+   343→            >
+   344→              <div className="flex items-center justify-between gap-2">
+   345→                <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+   346→                  {agent.name}
+   347→                </span>
+   348→                <div className="flex items-center gap-1.5 shrink-0">
+   349→                  {(agent.id.startsWith('imported-') || importedIds.has(agent.id)) && (
+   350→                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+   351→                      Imported
+   352→                    </span>
+   353→                  )}
+   354→                  <span className="text-[11px] font-mono text-slate-500">
+   355→                    {agent.protocol === 'a2a' ? 'A2A' : agent.protocol === 'mcp' ? 'MCP' : 'Native'}
+   356→                  </span>
+   357→                </div>
+   358→              </div>
+   359→              <div className="mt-1 text-xs font-medium text-indigo-600 dark:text-indigo-400">
+   360→                {agent.roleTag}
+   361→              </div>
+   362→              <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
+   363→                {agent.description}
+   364→              </p>
+   365→              <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 text-[11px] font-mono tabular-nums text-slate-500 truncate">
+   366→                {agent.provider} · {agent.tools.length} tools · ${agent.budget.maxCostUsd.toFixed(2)} cap
+   367→              </div>
+   368→            </button>
+   369→          );
+   370→        })}
+   371→      </div>
+   372→
+   373→      {/* Selected Agent Runner & Controls */}
+   374→      {selectedAgent && (
+   375→        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 overflow-hidden">
+   376→          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+   377→            <div>
+   378→              <div className="flex items-center gap-2">
+   379→                <Bot className="w-4 h-4 text-indigo-500" />
+   380→                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+   381→                  Execute {selectedAgent.name}
+   382→                </h2>
+   383→              </div>
+   384→              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+   385→                Model: {selectedAgent.model} · Tools: {selectedAgent.tools.join(', ')} · Delegation:{' '}
+   386→                {selectedAgent.delegation.canSpawn
+   387→                  ? `up to ${selectedAgent.delegation.maxConcurrent} children (${selectedAgent.delegation.allowed.join(', ')})`
+   388→                  : 'leaf only'}
+   389→              </div>
+   390→            </div>
+   391→
+   392→            <div className="flex items-center gap-2 shrink-0">
+   393→              <button
+   394→                type="button"
+   395→                onClick={() => handleCopyJson(selectedAgent)}
+   396→                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+   397→              >
+   398→                {copiedId === selectedAgent.id ? (
+   399→                  <>
+   400→                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+   401→                    Copied
+   402→                  </>
+   403→                ) : (
+   404→                  <>
+   405→                    <Copy className="w-3.5 h-3.5" />
+   406→                    Copy JSON
+   407→                  </>
+   408→                )}
+   409→              </button>
+   410→              <button
+   411→                type="button"
+   412→                onClick={() => handleExportAgent(selectedAgent)}
+   413→                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+   414→              >
+   415→                <Download className="w-3.5 h-3.5" />
+   416→                Export JSON
+   417→              </button>
+   418→            </div>
+   419→          </div>
+   420→
+   421→          <form onSubmit={handleRunAgent} className="p-5 space-y-4">
+   422→            <div className="flex flex-col sm:flex-row gap-3">
+   423→              <input
+   424→                value={taskInput}
+   425→                onChange={(e) => setTaskInput(e.target.value)}
+   426→                placeholder={`Give ${selectedAgent.name} an objective (e.g., "Audit our RAG pipeline for project isolation edge cases")...`}
+   427→                className="flex-1 px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+   428→              />
+   429→              <button
+   430→                type="submit"
+   431→                disabled={running || !taskInput.trim()}
+   432→                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+   433→              >
+   434→                {running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+   435→                <span>{running ? 'Running...' : 'Run Agent'}</span>
+   436→              </button>
+   437→            </div>
+   438→
+   439→            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500">
+   440→              <span className="inline-flex items-center gap-1.5">
+   441→                <Shield className="w-3.5 h-3.5 text-emerald-500" />
+   442→                FS: {selectedAgent.permissions.fs} · Shell: {selectedAgent.permissions.shell}
+   443→              </span>
+   444→              <span className="font-mono tabular-nums">
+   445→                Max depth: {selectedAgent.delegation.maxDepth} · Max tokens:{' '}
+   446→                {selectedAgent.budget.maxTokensPerRun.toLocaleString()}
+   447→              </span>
+   448→            </div>
+   449→
+   450→            {runError && (
+   451→              <div className="p-3 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
+   452→                {runError}
+   453→              </div>
+   454→            )}
+   455→
+   456→            {runResult && (
+   457→              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-4">
+   458→                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+   459→                  <span className="font-semibold text-slate-900 dark:text-white">
+   460→                    Run Output · {runResult.agentName}
+   461→                  </span>
+   462→                  <span className="font-mono tabular-nums">
+   463→                    {runResult.routedVia} · {runResult.latencyMs}ms
+   464→                  </span>
+   465→                </div>
+   466→
+   467→                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+   468→                  <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+   469→                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
+   470→                      Execution Trace
+   471→                    </div>
+   472→                    <ol className="space-y-1.5 text-xs text-slate-600 dark:text-slate-400 list-decimal list-inside">
+   473→                      {runResult.planSteps.map((step, i) => (
+   474→                        <li key={i}>{step}</li>
+   475→                      ))}
+   476→                    </ol>
+   477→                  </div>
+   478→                  <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-3">
+   479→                    <div>
+   480→                      <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+   481→                        Memory Candidate
+   482→                      </div>
+   483→                      <p className="text-xs text-slate-600 dark:text-slate-400">{runResult.memoryNote}</p>
+   484→                    </div>
+   485→                    {runResult.memoryNote && (
+   486→                      <button
+   487→                        type="button"
+   488→                        onClick={() => {
+   489→                          onSaveMemoryNote(
+   490→                            `${runResult.agentName}: ${taskInput.slice(0, 48)}`,
+   491→                            runResult.memoryNote,
+   492→                            ['agent-output', selectedAgent.id]
+   493→                          );
+   494→                        }}
+   495→                        className="self-start px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-400"
+   496→                      >
+   497→                        Promote to Brain Memory
+   498→                      </button>
+   499→                    )}
+   500→                  </div>
+   501→                </div>
+   502→
+   503→                <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 prose prose-sm dark:prose-invert max-w-none">
+   504→                  <Markdown>{runResult.finalOutput}</Markdown>
+   505→                </div>
+   506→              </div>
+   507→            )}
+   508→          </form>
+   509→        </div>
+   510→      )}
+   511→
+   512→      {/* Create / Import Modal */}
+   513→      {modalMode && (
+   514→        <div
+   515→          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+   516→          onClick={closeModal}
+   517→          role="dialog"
+   518→          aria-modal="true"
+   519→          aria-label={
+   520→            modalMode === 'create'
+   521→              ? 'Create Agent Definition'
+   522→              : importStep === 'review'
+   523→                ? 'Review Agent Import'
+   524→                : 'Import Agent JSON'
+   525→          }
+   526→        >
+   527→          <div
+   528→            className={`w-full ${
+   529→              modalMode === 'import' && importStep === 'review' ? 'max-w-2xl' : 'max-w-lg'
+   530→            } max-h-[85vh] overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4`}
+   531→            onClick={(e) => e.stopPropagation()}
+   532→          >
+   533→            <div className="flex items-center justify-between">
+   534→              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+   535→                {modalMode === 'create'
+   536→                  ? 'Create Agent Definition'
+   537→                  : importStep === 'review'
+   538→                    ? 'Review Agent Import'
+   539→                    : 'Import Agent JSON'}
+   540→              </h3>
+   541→              <button
+   542→                type="button"
+   543→                onClick={closeModal}
+   544→                aria-label="Close modal"
+   545→                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+   546→              >
+   547→                <X className="w-4 h-4" />
+   548→              </button>
+   549→            </div>
+   550→
+   551→            {modalMode === 'create' ? (
+   552→              <form onSubmit={handleCreateSubmit} className="space-y-3">
+   553→                <div>
+   554→                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+   555→                    Agent Name
+   556→                  </label>
+   557→                  <input
+   558→                    required
+   559→                    value={draftName}
+   560→                    onChange={(e) => setDraftName(e.target.value)}
+   561→                    placeholder="e.g., Security Auditor"
+   562→                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   563→                  />
+   564→                </div>
+   565→                <div className="grid grid-cols-2 gap-3">
+   566→                  <div>
+   567→                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+   568→                      Role Tag
+   569→                    </label>
+   570→                    <input
+   571→                      value={draftRole}
+   572→                      onChange={(e) => setDraftRole(e.target.value)}
+   573→                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   574→                    />
+   575→                  </div>
+   576→                  <div>
+   577→                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+   578→                      Model
+   579→                    </label>
+   580→                    <select
+   581→                      value={draftModel}
+   582→                      onChange={(e) => {
+   583→                        const m = AVAILABLE_MODELS.find((x) => x.id === e.target.value);
+   584→                        setDraftModel(e.target.value);
+   585→                        if (m) setDraftProvider(m.provider);
+   586→                      }}
+   587→                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   588→                    >
+   589→                      {AVAILABLE_MODELS.map((m) => (
+   590→                        <option key={m.id} value={m.id}>
+   591→                          {m.label}
+   592→                        </option>
+   593→                      ))}
+   594→                    </select>
+   595→                  </div>
+   596→                </div>
+   597→                <div>
+   598→                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+   599→                    Description
+   600→                  </label>
+   601→                  <input
+   602→                    value={draftDesc}
+   603→                    onChange={(e) => setDraftDesc(e.target.value)}
+   604→                    placeholder="What does this agent specialize in?"
+   605→                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   606→                  />
+   607→                </div>
+   608→                <div>
+   609→                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+   610→                    Tools (comma-separated)
+   611→                  </label>
+   612→                  <input
+   613→                    value={draftTools}
+   614→                    onChange={(e) => setDraftTools(e.target.value)}
+   615→                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   616→                  />
+   617→                </div>
+   618→                <div>
+   619→                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+   620→                    System Prompt
+   621→                  </label>
+   622→                  <textarea
+   623→                    rows={3}
+   624→                    value={draftPrompt}
+   625→                    onChange={(e) => setDraftPrompt(e.target.value)}
+   626→                    placeholder="Define persona, constraints, and output standards..."
+   627→                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   628→                  />
+   629→                </div>
+   630→                <div className="flex justify-end gap-2 pt-2">
+   631→                  <button
+   632→                    type="button"
+   633→                    onClick={closeModal}
+   634→                    className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800"
+   635→                  >
+   636→                    Cancel
+   637→                  </button>
+   638→                  <button
+   639→                    type="submit"
+   640→                    className="px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+   641→                  >
+   642→                    Save Agent
+   643→                  </button>
+   644→                </div>
+   645→              </form>
+   646→            ) : importStep === 'review' && pendingReview ? (
+   647→              <ImportReviewPanel
+   648→                agent={pendingReview.agent}
+   649→                diffs={pendingReview.diffs}
+   650→                conflict={pendingReview.conflict}
+   651→                promptWarnings={pendingReview.promptWarnings}
+   652→                highRiskAcknowledged={highRiskAck}
+   653→                onToggleHighRiskAck={setHighRiskAck}
+   654→                onApprove={handleApproveImport}
+   655→                onBackToEdit={handleBackToEdit}
+   656→                onReject={closeModal}
+   657→              />
+   658→            ) : (
+   659→              <form onSubmit={handleImportSubmit} className="space-y-3">
+   660→                <p className="text-xs text-slate-500">
+   661→                  Paste an AgentDefinition JSON preset (e.g.,{' '}
+   662→                  <code className="font-mono">{'{"name":"Research Agent","provider":"deepseek","model":"deepseek-v3","tools":["web","memory"]}'}</code>
+   663→                  ).
+   664→                </p>
+   665→                <textarea
+   666→                  rows={8}
+   667→                  value={importJson}
+   668→                  onChange={(e) => setImportJson(e.target.value)}
+   669→                  placeholder='{"name": "Research Agent", "provider": "gemini", "model": "gemini-4-hydrogen", "tools": ["web.search", "memory.read", "wiki.read"]}'
+   670→                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+   671→                />
+   672→                {importErrors.length > 0 && (
+   673→                  <ul className="list-disc list-inside space-y-1 text-xs text-red-500">
+   674→                    {importErrors.map((err, idx) => (
+   675→                      <li key={idx}>{err}</li>
+   676→                    ))}
+   677→                  </ul>
+   678→                )}
+   679→                <div className="flex justify-end gap-2 pt-2">
+   680→                  <button
+   681→                    type="button"
+   682→                    onClick={closeModal}
+   683→                    className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800"
+   684→                  >
+   685→                    Cancel
+   686→                  </button>
+   687→                  <button
+   688→                    type="submit"
+   689→                    className="px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+   690→                  >
+   691→                    Review Import
+   692→                  </button>
+   693→                </div>
+   694→              </form>
+   695→            )}
+   696→          </div>
+   697→        </div>
+   698→      )}
+   699→    </div>
+   700→  );
+   701→}
+   702→

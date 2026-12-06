@@ -1,0 +1,15 @@
+backend:
+  sqlite: ./store/memory.db
+  # upgrade later without API change:
+  # graph: kuzu://./store/graph.kz
+  # vector: lancedb://./store/vectors
+embeddings:
+  model: nomic-embed-text
+  dim: auto
+scopes: [global, project, session]
+consolidation:
+  decay_days: 45
+  promote_after_reuse: 3
+  conflict_policy: newest_wins_with_provenance
+node_types: [Project, Requirement, Decision, Pattern, Component, File, API, Error, Fix, UserPref]
+edge_types: [IMPLEMENTS, DEPENDS_ON, FIXED_BY, SUPERSEDES, CONFLICTS_WITH, TESTED_BY]

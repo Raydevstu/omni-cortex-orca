@@ -1,0 +1,1199 @@
+     1→'use client';
+     2→
+     3→import React, { useEffect, useMemo, useRef, useState } from 'react';
+     4→import Markdown from 'react-markdown';
+     5→import { motion, useReducedMotion } from 'motion/react';
+     6→import {
+     7→  Bot,
+     8→  BookOpen,
+     9→  Brain,
+    10→  ChevronDown,
+    11→  FileCode2,
+    12→  FolderKanban,
+    13→  GitBranch,
+    14→  Globe,
+    15→  Loader2,
+    16→  MessageSquare,
+    17→  Plug,
+    18→  Plus,
+    19→  Send,
+    20→  Sparkles,
+    21→  Terminal,
+    22→  TriangleAlert,
+    23→  Users,
+    24→  X,
+    25→  Zap,
+    26→  Check,
+    27→} from 'lucide-react';
+    28→import { AVAILABLE_MODELS } from '@/lib/seed-data';
+    29→import { retrieveHybridContext } from '@/lib/rag';
+    30→import type {
+    31→  ChatCitation,
+    32→  ChatMessage,
+    33→  ChatMode,
+    34→  ChatThread,
+    35→  CortexState,
+    36→  InspectorTarget,
+    37→  KnowledgeTab,
+    38→  ModuleId,
+    39→  RunLogEntry,
+    40→} from '@/lib/types';
+    41→import { Button, IconButton, Tooltip, Kbd, Chip, EmptyState, Card, Segmented, cx } from '../ui';
+    42→import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
+    43→import {
+    44→  DropdownMenu,
+    45→  DropdownMenuTrigger,
+    46→  DropdownMenuContent,
+    47→  DropdownMenuGroup,
+    48→  DropdownMenuLabel,
+    49→  DropdownMenuItem,
+    50→  DropdownMenuSeparator,
+    51→} from '@/components/ui/dropdown-menu';
+    52→
+    53→interface ChatModuleProps {
+    54→  state: CortexState;
+    55→  activeChatId: string;
+    56→  onUpdateChat: (chatId: string, updater: (prev: ChatThread) => ChatThread) => void;
+    57→  onAddLog: (entry: Omit<RunLogEntry, 'id' | 'timestamp'>) => void;
+    58→  onNavigate: (module: ModuleId, opts?: { knowledgeTab?: KnowledgeTab; inspector?: InspectorTarget }) => void;
+    59→  onCreateChat: (mode?: ChatMode) => void;
+    60→}
+    61→
+    62→/* Primary modes shown in the compact bottom segmented control.
+    63→   Brain/Wiki scoping stays available inside the "+" enhance menu (and on mobile it is the only entry point). */
+    64→const CHAT_MODES: Array<{ value: ChatMode; label: string; icon: React.ReactNode }> = [
+    65→  { value: 'new', label: 'Standard', icon: <Sparkles className="h-3 w-3" strokeWidth={1.75} /> },
+    66→  { value: 'project', label: 'Project', icon: <FolderKanban className="h-3 w-3" strokeWidth={1.75} /> },
+    67→  { value: 'multi-agent', label: 'Multi-Agent', icon: <Users className="h-3 w-3" strokeWidth={1.75} /> },
+    68→];
+    69→
+    70→/* Full mode list — surfaced in the "+" menu so every breakpoint can reach every mode. */
+    71→const ALL_CHAT_MODES: Array<{ value: ChatMode; label: string; hint: string; icon: React.ReactNode }> = [
+    72→  {
+    73→    value: 'new',
+    74→    label: 'Standard',
+    75→    hint: 'Full knowledge scope',
+    76→    icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />,
+    77→  },
+    78→  {
+    79→    value: 'project',
+    80→    label: 'Project Chat',
+    81→    hint: 'Isolated project space',
+    82→    icon: <FolderKanban className="h-3.5 w-3.5" strokeWidth={1.75} />,
+    83→  },
+    84→  {
+    85→    value: 'multi-agent',
+    86→    label: 'Multi-Agent Council',
+    87→    hint: 'Hermes + Architect + Grok',
+    88→    icon: <Users className="h-3.5 w-3.5" strokeWidth={1.75} />,
+    89→  },
+    90→  {
+    91→    value: 'brain',
+    92→    label: 'Brain Only',
+    93→    hint: 'Second Brain memories scope',
+    94→    icon: <Brain className="h-3.5 w-3.5" strokeWidth={1.75} />,
+    95→  },
+    96→  {
+    97→    value: 'wiki',
+    98→    label: 'Wiki Only',
+    99→    hint: 'Compiled wiki pages scope',
+   100→    icon: <BookOpen className="h-3.5 w-3.5" strokeWidth={1.75} />,
+   101→  },
+   102→];
+   103→
+   104→const SUGGESTED_PROMPTS = [
+   105→  'How does our Hybrid RAG pipeline prevent project cross-talk?',
+   106→  'Summarize our safe subagent delegation limits',
+   107→  'Give me a hook for Episode 14 using our MCP notes',
+   108→];
+   109→
+   110→/* Shared trigger style for the compact composer dropdowns (model / agent / project). */
+   111→const composerTriggerClass =
+   112→  'inline-flex h-7 max-w-[190px] shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2 text-xs font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-zinc-700 dark:hover:bg-zinc-800';
+   113→
+   114→const menuRowClass =
+   115→  'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs text-zinc-700 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 dark:text-zinc-300 dark:hover:bg-zinc-800';
+   116→
+   117→function formatTime(iso: string) {
+   118→  const d = new Date(iso);
+   119→  if (Number.isNaN(d.getTime())) return '';
+   120→  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+   121→}
+   122→
+   123→function CitationIcon({ sourceType }: { sourceType: ChatCitation['sourceType'] }) {
+   124→  if (sourceType === 'brain') return <Brain className="h-3 w-3 shrink-0" strokeWidth={1.75} />;
+   125→  if (sourceType === 'wiki') return <FileCode2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />;
+   126→  return <GitBranch className="h-3 w-3 shrink-0" strokeWidth={1.75} />;
+   127→}
+   128→
+   129→/* ------------------------------------------------------------------ */
+   130→/* Model Picker — grouped by tier, with context window + active check  */
+   131→/* ------------------------------------------------------------------ */
+   132→function ModelPicker({
+   133→  currentModelId,
+   134→  onSelectModel,
+   135→}: {
+   136→  currentModelId: string;
+   137→  onSelectModel: (id: string) => void;
+   138→}) {
+   139→  const current = AVAILABLE_MODELS.find((m) => m.id === currentModelId) ?? AVAILABLE_MODELS[0];
+   140→  const tierLabels: Record<string, string> = { fast: 'Fast', reasoning: 'Reasoning', local: 'Local' };
+   141→  return (
+   142→    <DropdownMenu>
+   143→      <DropdownMenuTrigger asChild>
+   144→        <button type="button" className={composerTriggerClass} aria-label="Select AI model">
+   145→          <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-500" strokeWidth={1.75} />
+   146→          {/* Short name in the trigger — provider + routing detail live in the dropdown */}
+   147→          <span className="min-w-0 truncate">{current.label.replace(/\s*\(Routed\)$/, '')}</span>
+   148→          <ChevronDown className="h-3 w-3 shrink-0 text-zinc-400" strokeWidth={1.75} />
+   149→        </button>
+   150→      </DropdownMenuTrigger>
+   151→      <DropdownMenuContent align="start" className="w-64">
+   152→        <DropdownMenuLabel>AI Model</DropdownMenuLabel>
+   153→        <DropdownMenuSeparator />
+   154→        {(['fast', 'reasoning', 'local'] as const).map((tier) => {
+   155→          const tierModels = AVAILABLE_MODELS.filter((m) => m.tier === tier);
+   156→          if (tierModels.length === 0) return null;
+   157→          return (
+   158→            <DropdownMenuGroup key={tier}>
+   159→              <DropdownMenuLabel className="text-[10px] uppercase tracking-wider text-zinc-400">
+   160→                {tierLabels[tier]}
+   161→              </DropdownMenuLabel>
+   162→              {tierModels.map((m) => (
+   163→                <DropdownMenuItem
+   164→                  key={m.id}
+   165→                  onClick={() => onSelectModel(m.id)}
+   166→                  className="flex items-center justify-between gap-2"
+   167→                >
+   168→                  <div className="flex min-w-0 flex-col">
+   169→                    <span className="truncate font-medium">{m.label}</span>
+   170→                    <span className="truncate text-[10px] text-zinc-500">
+   171→                      {m.providerLabel} · {m.contextWindow} context
+   172→                    </span>
+   173→                  </div>
+   174→                  {m.id === currentModelId && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />}
+   175→                </DropdownMenuItem>
+   176→              ))}
+   177→            </DropdownMenuGroup>
+   178→          );
+   179→        })}
+   180→      </DropdownMenuContent>
+   181→    </DropdownMenu>
+   182→  );
+   183→}
+   184→
+   185→/* ------------------------------------------------------------------ */
+   186→/* Agent Picker — persona selection, compact dropdown                 */
+   187→/* ------------------------------------------------------------------ */
+   188→function AgentPicker({
+   189→  agents,
+   190→  currentAgentId,
+   191→  onSelectAgent,
+   192→}: {
+   193→  agents: CortexState['agents'];
+   194→  currentAgentId: string;
+   195→  onSelectAgent: (id: string) => void;
+   196→}) {
+   197→  const current = agents.find((a) => a.id === currentAgentId) ?? agents[0];
+   198→  return (
+   199→    <DropdownMenu>
+   200→      <DropdownMenuTrigger asChild>
+   201→        <button type="button" className={composerTriggerClass} aria-label="Select agent persona">
+   202→          <Bot className="h-3.5 w-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+   203→          <span className="min-w-0 truncate">{current?.name ?? 'Agent'}</span>
+   204→          <ChevronDown className="h-3 w-3 shrink-0 text-zinc-400" strokeWidth={1.75} />
+   205→        </button>
+   206→      </DropdownMenuTrigger>
+   207→      <DropdownMenuContent align="start" className="w-56">
+   208→        <DropdownMenuLabel>Agent Persona</DropdownMenuLabel>
+   209→        <DropdownMenuSeparator />
+   210→        {agents.map((a) => (
+   211→          <DropdownMenuItem
+   212→            key={a.id}
+   213→            onClick={() => onSelectAgent(a.id)}
+   214→            className="flex items-center justify-between gap-2"
+   215→          >
+   216→            <div className="flex min-w-0 flex-col">
+   217→              <span className="truncate font-medium">{a.name}</span>
+   218→              <span className="truncate text-[10px] text-zinc-500">{a.roleTag}</span>
+   219→            </div>
+   220→            {a.id === currentAgentId && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />}
+   221→          </DropdownMenuItem>
+   222→        ))}
+   223→      </DropdownMenuContent>
+   224→    </DropdownMenu>
+   225→  );
+   226→}
+   227→
+   228→/* ------------------------------------------------------------------ */
+   229→/* Project Picker — scope selection (Global or isolated project)       */
+   230→/* ------------------------------------------------------------------ */
+   231→function ProjectPicker({
+   232→  projects,
+   233→  currentProjectId,
+   234→  onSelectProject,
+   235→}: {
+   236→  projects: CortexState['projects'];
+   237→  currentProjectId: string | null;
+   238→  onSelectProject: (id: string | null) => void;
+   239→}) {
+   240→  const current = projects.find((p) => p.id === currentProjectId) ?? null;
+   241→  return (
+   242→    <DropdownMenu>
+   243→      <DropdownMenuTrigger asChild>
+   244→        <button type="button" className={composerTriggerClass} aria-label="Select project scope">
+   245→          <FolderKanban className="h-3.5 w-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+   246→          <span className="min-w-0 truncate">{current?.name ?? 'Global'}</span>
+   247→          <ChevronDown className="h-3 w-3 shrink-0 text-zinc-400" strokeWidth={1.75} />
+   248→        </button>
+   249→      </DropdownMenuTrigger>
+   250→      <DropdownMenuContent align="start" className="w-60">
+   251→        <DropdownMenuLabel>Project Scope</DropdownMenuLabel>
+   252→        <DropdownMenuSeparator />
+   253→        <DropdownMenuItem
+   254→          onClick={() => onSelectProject(null)}
+   255→          className="flex items-center justify-between gap-2"
+   256→        >
+   257→          <span className="font-medium">Global Workspace</span>
+   258→          {currentProjectId === null && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />}
+   259→        </DropdownMenuItem>
+   260→        {projects.map((p) => (
+   261→          <DropdownMenuItem
+   262→            key={p.id}
+   263→            onClick={() => onSelectProject(p.id)}
+   264→            className="flex items-center justify-between gap-2"
+   265→          >
+   266→            <div className="flex min-w-0 flex-col">
+   267→              <span className="truncate font-medium">{p.name}</span>
+   268→              <span className="truncate text-[10px] text-zinc-500">
+   269→                {p.isolated ? 'Isolated space' : 'Shared space'} · {p.filesCount} files
+   270→              </span>
+   271→            </div>
+   272→            {p.id === currentProjectId && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />}
+   273→          </DropdownMenuItem>
+   274→        ))}
+   275→      </DropdownMenuContent>
+   276→    </DropdownMenu>
+   277→  );
+   278→}
+   279→
+   280→/* ------------------------------------------------------------------ */
+   281→/* Plus Menu: Chat Mode, Shell/Browser modes, Tools, Skills, Plugins  */
+   282→/* ------------------------------------------------------------------ */
+   283→function ComposerPlusMenu({
+   284→  state,
+   285→  chatMode,
+   286→  onSelectMode,
+   287→  selectedTools,
+   288→  setSelectedTools,
+   289→  selectedSkills,
+   290→  setSelectedSkills,
+   291→  selectedPlugins,
+   292→  setSelectedPlugins,
+   293→  shellMode,
+   294→  setShellMode,
+   295→  browserMode,
+   296→  setBrowserMode,
+   297→}: {
+   298→  state: CortexState;
+   299→  chatMode: ChatMode;
+   300→  onSelectMode: (mode: ChatMode) => void;
+   301→  selectedTools: string[];
+   302→  setSelectedTools: (tools: string[]) => void;
+   303→  selectedSkills: string[];
+   304→  setSelectedSkills: (skills: string[]) => void;
+   305→  selectedPlugins: string[];
+   306→  setSelectedPlugins: (plugins: string[]) => void;
+   307→  shellMode: boolean;
+   308→  setShellMode: (mode: boolean) => void;
+   309→  browserMode: boolean;
+   310→  setBrowserMode: (mode: boolean) => void;
+   311→}) {
+   312→  const [open, setOpen] = useState(false);
+   313→  const allTools = useMemo(
+   314→    () => Array.from(new Set(state.agents.flatMap((a) => a.tools))),
+   315→    [state.agents]
+   316→  );
+   317→  const allSkills = useMemo(
+   318→    () => Array.from(new Set(state.agents.flatMap((a) => a.skills))),
+   319→    [state.agents]
+   320→  );
+   321→  const connectedPlugins = useMemo(
+   322→    () => state.plugins.filter((p) => p.connected),
+   323→    [state.plugins]
+   324→  );
+   325→
+   326→  const toggleItem = <T,>(list: T[], setList: (l: T[]) => void, item: T) => {
+   327→    setList(list.includes(item) ? list.filter((x) => x !== item) : [...list, item]);
+   328→  };
+   329→
+   330→  return (
+   331→    <Popover open={open} onOpenChange={setOpen}>
+   332→      <PopoverTrigger asChild>
+   333→        <Tooltip content="Enhance prompt — modes, tools, skills, plugins" side="top">
+   334→          <IconButton size="sm" active={open} aria-label="Enhance prompt with modes, tools, and skills">
+   335→            <Plus className="h-4 w-4" strokeWidth={1.75} />
+   336→          </IconButton>
+   337→        </Tooltip>
+   338→      </PopoverTrigger>
+   339→      <PopoverContent align="start" side="top" className="w-80 p-0">
+   340→        <div className="border-b border-zinc-100 px-3 py-2.5 dark:border-zinc-800">
+   341→          <h3 className="text-xs font-semibold text-zinc-900 dark:text-white">Enhance Prompt</h3>
+   342→          <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+   343→            Switch chat mode, toggle shell/browser, and attach tools, skills, and plugins to this
+   344→            message.
+   345→          </p>
+   346→        </div>
+   347→        <div className="max-h-96 space-y-3 overflow-y-auto p-2">
+   348→          {/* Chat Mode — full mode list (mobile's only entry point) */}
+   349→          <div>
+   350→            <div className="micro-label px-2 pb-1">Chat Mode</div>
+   351→            {ALL_CHAT_MODES.map((mode) => (
+   352→              <button
+   353→                key={mode.value}
+   354→                type="button"
+   355→                aria-pressed={chatMode === mode.value}
+   356→                onClick={() => onSelectMode(mode.value)}
+   357→                className={cx(
+   358→                  menuRowClass,
+   359→                  chatMode === mode.value
+   360→                    ? 'bg-emerald-500/10 text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-300'
+   361→                    : ''
+   362→                )}
+   363→              >
+   364→                {mode.icon}
+   365→                <span className="flex min-w-0 flex-col">
+   366→                  <span className="font-medium">{mode.label}</span>
+   367→                  <span className="truncate text-[10px] text-zinc-400 dark:text-zinc-500">
+   368→                    {mode.hint}
+   369→                  </span>
+   370→                </span>
+   371→                {chatMode === mode.value && (
+   372→                  <Check className="ml-auto h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   373→                )}
+   374→              </button>
+   375→            ))}
+   376→          </div>
+   377→
+   378→          <DropdownMenuSeparator />
+   379→
+   380→          {/* Composer Modes */}
+   381→          <div>
+   382→            <div className="micro-label px-2 pb-1">Composer Modes</div>
+   383→            <button
+   384→              type="button"
+   385→              aria-pressed={shellMode}
+   386→              onClick={() => setShellMode(!shellMode)}
+   387→              className={cx(
+   388→                menuRowClass,
+   389→                shellMode
+   390→                  ? 'bg-amber-500/10 text-amber-700 dark:bg-amber-400/10 dark:text-amber-300'
+   391→                  : ''
+   392→              )}
+   393→            >
+   394→              <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   395→              <span className="flex min-w-0 flex-col">
+   396→                <span className="font-medium">Shell / PowerShell Mode</span>
+   397→                <span className="truncate text-[10px] text-zinc-400 dark:text-zinc-500">
+   398→                  Monospace terminal composer for commands
+   399→                </span>
+   400→              </span>
+   401→              {shellMode && (
+   402→                <Check className="ml-auto h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   403→              )}
+   404→            </button>
+   405→            <button
+   406→              type="button"
+   407→              aria-pressed={browserMode}
+   408→              onClick={() => setBrowserMode(!browserMode)}
+   409→              className={cx(
+   410→                menuRowClass,
+   411→                browserMode
+   412→                  ? 'bg-emerald-500/10 text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-300'
+   413→                  : ''
+   414→              )}
+   415→            >
+   416→              <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   417→              <span className="flex min-w-0 flex-col">
+   418→                <span className="font-medium">Browser Control</span>
+   419→                <span className="truncate text-[10px] text-zinc-400 dark:text-zinc-500">
+   420→                  Guide the browser toolchain step-by-step
+   421→                </span>
+   422→              </span>
+   423→              {browserMode && (
+   424→                <Check className="ml-auto h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   425→              )}
+   426→            </button>
+   427→          </div>
+   428→
+   429→          <DropdownMenuSeparator />
+   430→
+   431→          {/* Tools */}
+   432→          <div>
+   433→            <div className="micro-label px-2 pb-1">Tools</div>
+   434→            {allTools.length === 0 && (
+   435→              <div className="px-2 py-1 text-[11px] text-zinc-400">No tools available</div>
+   436→            )}
+   437→            {allTools.map((tool) => (
+   438→              <button
+   439→                key={tool}
+   440→                type="button"
+   441→                aria-pressed={selectedTools.includes(tool)}
+   442→                onClick={() => toggleItem(selectedTools, setSelectedTools, tool)}
+   443→                className={cx(
+   444→                  menuRowClass,
+   445→                  selectedTools.includes(tool) && 'text-emerald-700 dark:text-emerald-300'
+   446→                )}
+   447→              >
+   448→                <Zap
+   449→                  className={cx(
+   450→                    'h-3.5 w-3.5 shrink-0',
+   451→                    selectedTools.includes(tool) ? 'text-emerald-500' : 'text-zinc-400'
+   452→                  )}
+   453→                  strokeWidth={1.75}
+   454→                />
+   455→                <span className="truncate font-medium">{tool}</span>
+   456→                {selectedTools.includes(tool) && (
+   457→                  <Check className="ml-auto h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   458→                )}
+   459→              </button>
+   460→            ))}
+   461→          </div>
+   462→
+   463→          <DropdownMenuSeparator />
+   464→
+   465→          {/* Skills */}
+   466→          <div>
+   467→            <div className="micro-label px-2 pb-1">Skills</div>
+   468→            {allSkills.length === 0 && (
+   469→              <div className="px-2 py-1 text-[11px] text-zinc-400">No skills available</div>
+   470→            )}
+   471→            {allSkills.map((skill) => (
+   472→              <button
+   473→                key={skill}
+   474→                type="button"
+   475→                aria-pressed={selectedSkills.includes(skill)}
+   476→                onClick={() => toggleItem(selectedSkills, setSelectedSkills, skill)}
+   477→                className={cx(
+   478→                  menuRowClass,
+   479→                  selectedSkills.includes(skill) && 'text-emerald-700 dark:text-emerald-300'
+   480→                )}
+   481→              >
+   482→                <Sparkles
+   483→                  className={cx(
+   484→                    'h-3.5 w-3.5 shrink-0',
+   485→                    selectedSkills.includes(skill) ? 'text-emerald-500' : 'text-zinc-400'
+   486→                  )}
+   487→                  strokeWidth={1.75}
+   488→                />
+   489→                <span className="truncate font-medium">{skill}</span>
+   490→                {selectedSkills.includes(skill) && (
+   491→                  <Check className="ml-auto h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   492→                )}
+   493→              </button>
+   494→            ))}
+   495→          </div>
+   496→
+   497→          <DropdownMenuSeparator />
+   498→
+   499→          {/* Plugins & MCP */}
+   500→          <div>
+   501→            <div className="micro-label px-2 pb-1">Plugins &amp; MCP</div>
+   502→            {connectedPlugins.length === 0 && (
+   503→              <div className="px-2 py-1 text-[11px] text-zinc-400">No connected plugins</div>
+   504→            )}
+   505→            {connectedPlugins.map((plugin) => (
+   506→              <button
+   507→                key={plugin.id}
+   508→                type="button"
+   509→                aria-pressed={selectedPlugins.includes(plugin.name)}
+   510→                onClick={() => toggleItem(selectedPlugins, setSelectedPlugins, plugin.name)}
+   511→                className={cx(
+   512→                  menuRowClass,
+   513→                  selectedPlugins.includes(plugin.name) && 'text-emerald-700 dark:text-emerald-300'
+   514→                )}
+   515→              >
+   516→                <Plug
+   517→                  className={cx(
+   518→                    'h-3.5 w-3.5 shrink-0',
+   519→                    selectedPlugins.includes(plugin.name) ? 'text-emerald-500' : 'text-zinc-400'
+   520→                  )}
+   521→                  strokeWidth={1.75}
+   522→                />
+   523→                <span className="flex min-w-0 flex-col">
+   524→                  <span className="truncate font-medium">{plugin.name}</span>
+   525→                  <span className="truncate text-[10px] text-zinc-400 dark:text-zinc-500">
+   526→                    {plugin.mcpExposed ? 'MCP exposed' : plugin.category}
+   527→                  </span>
+   528→                </span>
+   529→                {selectedPlugins.includes(plugin.name) && (
+   530→                  <Check className="ml-auto h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   531→                )}
+   532→              </button>
+   533→            ))}
+   534→          </div>
+   535→        </div>
+   536→      </PopoverContent>
+   537→    </Popover>
+   538→  );
+   539→}
+   540→
+   541→/* ------------------------------------------------------------------ */
+   542→/* Removable attachment chip                                           */
+   543→/* ------------------------------------------------------------------ */
+   544→function AttachmentChip({
+   545→  tone,
+   546→  icon,
+   547→  label,
+   548→  onRemove,
+   549→}: {
+   550→  tone: 'accent' | 'warning' | 'neutral' | 'outline';
+   551→  icon: React.ReactNode;
+   552→  label: string;
+   553→  onRemove: () => void;
+   554→}) {
+   555→  return (
+   556→    <Chip tone={tone}>
+   557→      {icon}
+   558→      <span className="max-w-[160px] truncate">{label}</span>
+   559→      <button
+   560→        type="button"
+   561→        onClick={onRemove}
+   562→        aria-label={`Remove ${label}`}
+   563→        className="rounded p-0.5 transition-colors hover:bg-black/5 hover:text-rose-500 dark:hover:bg-white/10"
+   564→      >
+   565→        <X className="h-3 w-3" strokeWidth={2} />
+   566→      </button>
+   567→    </Chip>
+   568→  );
+   569→}
+   570→
+   571→/* ------------------------------------------------------------------ */
+   572→/* Main Chat Module — single intelligent bottom composer               */
+   573→/* ------------------------------------------------------------------ */
+   574→export function ChatModule({
+   575→  state,
+   576→  activeChatId,
+   577→  onUpdateChat,
+   578→  onAddLog,
+   579→  onNavigate,
+   580→  onCreateChat,
+   581→}: ChatModuleProps) {
+   582→  const [input, setInput] = useState('');
+   583→  const [sending, setSending] = useState(false);
+   584→  const [useRag, setUseRag] = useState(true);
+   585→  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+   586→  const [shellMode, setShellMode] = useState(false);
+   587→  const [browserMode, setBrowserMode] = useState(false);
+   588→  const [selectedTools, setSelectedTools] = useState<string[]>([]);
+   589→  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+   590→  const [selectedPlugins, setSelectedPlugins] = useState<string[]>([]);
+   591→
+   592→  const endRef = useRef<HTMLDivElement>(null);
+   593→  const formRef = useRef<HTMLFormElement>(null);
+   594→  const textareaRef = useRef<HTMLTextAreaElement>(null);
+   595→  const reduced = useReducedMotion();
+   596→
+   597→  const chat = useMemo(
+   598→    () => state.chats.find((c) => c.id === activeChatId) ?? state.chats[0],
+   599→    [state.chats, activeChatId]
+   600→  );
+   601→
+   602→  /* Presentational only: auto-grow the composer textarea up to the max-h cap */
+   603→  useEffect(() => {
+   604→    const el = textareaRef.current;
+   605→    if (!el) return;
+   606→    el.style.height = 'auto';
+   607→    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+   608→  }, [input]);
+   609→
+   610→  if (!chat) {
+   611→    return (
+   612→      <div className="flex h-full flex-col items-center justify-center p-8">
+   613→        <EmptyState
+   614→          icon={<MessageSquare className="h-5 w-5" strokeWidth={1.75} />}
+   615→          title="No active chat thread."
+   616→          hint="Spin up a fresh conversation to put the router and agents to work."
+   617→          action={
+   618→            <Button variant="primary" onClick={() => onCreateChat('new')}>
+   619→              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+   620→              Start Conversation
+   621→            </Button>
+   622→          }
+   623→        />
+   624→      </div>
+   625→    );
+   626→  }
+   627→
+   628→  const activeAgent = state.agents.find((a) => a.id === chat.agentId) ?? state.agents[0];
+   629→  const activeProject = state.projects.find((p) => p.id === chat.projectId) ?? null;
+   630→  const scopeLabel =
+   631→    chat.mode === 'project'
+   632→      ? activeProject?.name ?? 'Project'
+   633→      : chat.mode === 'brain'
+   634→        ? 'Brain Only'
+   635→        : chat.mode === 'wiki'
+   636→          ? 'Wiki Only'
+   637→          : 'Global Workspace';
+   638→  const hasAttachments =
+   639→    selectedTools.length > 0 ||
+   640→    selectedSkills.length > 0 ||
+   641→    selectedPlugins.length > 0 ||
+   642→    shellMode ||
+   643→    browserMode;
+   644→
+   645→  const handleSend = async (e: React.FormEvent) => {
+   646→    e.preventDefault();
+   647→    const trimmed = input.trim();
+   648→    if (!trimmed || sending) return;
+   649→
+   650→    setErrorMsg(null);
+   651→    const userMsg: ChatMessage = {
+   652→      id: `msg-${Date.now()}`,
+   653→      role: 'user',
+   654→      content: trimmed,
+   655→      timestamp: new Date().toISOString(),
+   656→    };
+   657→
+   658→    const nextTitle =
+   659→      chat.messages.length === 0
+   660→        ? trimmed.slice(0, 48) + (trimmed.length > 48 ? '...' : '')
+   661→        : chat.title;
+   662→
+   663→    onUpdateChat(chat.id, (prev) => ({
+   664→      ...prev,
+   665→      title: nextTitle,
+   666→      updatedAt: new Date().toISOString(),
+   667→      messages: [...prev.messages, userMsg],
+   668→    }));
+   669→    setInput('');
+   670→    setSending(true);
+   671→
+   672→    // Hybrid RAG retrieval
+   673→    const rag = useRag
+   674→      ? retrieveHybridContext({
+   675→          query: trimmed,
+   676→          brainItems: state.brainItems,
+   677→          wikiPages: state.wikiPages,
+   678→          graphNodes: state.graphNodes,
+   679→          graphEdges: state.graphEdges,
+   680→          activeProjectId: chat.mode === 'project' ? chat.projectId : null,
+   681→          includeBrain: chat.mode !== 'wiki',
+   682→          includeWiki: chat.mode !== 'brain',
+   683→        })
+   684→      : { citations: [], contextPrompt: '' };
+   685→
+   686→    if (useRag && rag.citations.length > 0) {
+   687→      onAddLog({
+   688→        source: 'RAG',
+   689→        level: 'info',
+   690→        message: `Retrieved ${rag.citations.length} context source(s) for ${activeAgent?.name ?? 'Chat'}`,
+   691→        detail: rag.citations.map((c) => c.title).join(', '),
+   692→      });
+   693→    }
+   694→
+   695→    const attachmentCount = selectedTools.length + selectedSkills.length + selectedPlugins.length;
+   696→    if (attachmentCount > 0) {
+   697→      onAddLog({
+   698→        source: 'Agent',
+   699→        level: 'info',
+   700→        message: `Attached ${attachmentCount} capabilit${attachmentCount === 1 ? 'y' : 'ies'} to ${activeAgent?.name ?? 'chat'} prompt`,
+   701→        detail: [
+   702→          selectedTools.length > 0 ? `${selectedTools.length} tool(s)` : '',
+   703→          selectedSkills.length > 0 ? `${selectedSkills.length} skill(s)` : '',
+   704→          selectedPlugins.length > 0 ? `${selectedPlugins.length} plugin(s)` : '',
+   705→        ]
+   706→          .filter(Boolean)
+   707→          .join(', '),
+   708→      });
+   709→    }
+   710→
+   711→    try {
+   712→      const multiAgentInstruction =
+   713→        chat.mode === 'multi-agent'
+   714→          ? `${activeAgent?.systemPrompt ?? ''}\n\nMULTI-AGENT MODE: Synthesize perspectives from Hermes (research), Architect (systems), and Grok (critique) before giving a unified recommendation.`
+   715→          : activeAgent?.systemPrompt;
+   716→
+   717→      const res = await fetch('/api/chat', {
+   718→        method: 'POST',
+   719→        headers: { 'Content-Type': 'application/json' },
+   720→        body: JSON.stringify({
+   721→          messages: [...chat.messages, userMsg].map((m) => ({ role: m.role, content: m.content })),
+   722→          mode: chat.mode,
+   723→          modelId: chat.modelId,
+   724→          agentName: chat.mode === 'multi-agent' ? 'Multi-Agent Council' : activeAgent?.name,
+   725→          agentSystemPrompt: multiAgentInstruction,
+   726→          projectName: activeProject?.name ?? null,
+   727→          ragContext: useRag ? rag.contextPrompt : '',
+   728→          // Enhanced composer payload — woven into the system prompt server-side
+   729→          tools: selectedTools,
+   730→          skills: selectedSkills,
+   731→          plugins: selectedPlugins,
+   732→          shellMode,
+   733→          browserMode,
+   734→        }),
+   735→      });
+   736→
+   737→      const data = (await res.json()) as {
+   738→        reply?: string;
+   739→        routedVia?: string;
+   740→        latencyMs?: number;
+   741→        error?: string;
+   742→      };
+   743→
+   744→      if (!res.ok || !data.reply) {
+   745→        throw new Error(data.error || 'Chat request failed.');
+   746→      }
+   747→
+   748→      const assistantMsg: ChatMessage = {
+   749→        id: `msg-${Date.now() + 1}`,
+   750→        role: 'assistant',
+   751→        content: data.reply,
+   752→        timestamp: new Date().toISOString(),
+   753→        agentId: activeAgent?.id,
+   754→        agentName: chat.mode === 'multi-agent' ? 'Multi-Agent Council' : activeAgent?.name,
+   755→        modelLabel: data.routedVia ?? chat.modelId,
+   756→        citations: rag.citations,
+   757→        latencyMs: data.latencyMs,
+   758→      };
+   759→
+   760→      onUpdateChat(chat.id, (prev) => ({
+   761→        ...prev,
+   762→        updatedAt: new Date().toISOString(),
+   763→        messages: [...prev.messages, assistantMsg],
+   764→      }));
+   765→
+   766→      onAddLog({
+   767→        source: 'Router',
+   768→        level: 'success',
+   769→        message: `${data.routedVia ?? chat.modelId} responded in ${data.latencyMs ?? 0}ms`,
+   770→        detail: `${rag.citations.length} RAG citations attached`,
+   771→      });
+   772→
+   773→      // Per-message attachments are consumed on success; modes persist.
+   774→      setSelectedTools([]);
+   775→      setSelectedSkills([]);
+   776→      setSelectedPlugins([]);
+   777→    } catch (err) {
+   778→      const msg = err instanceof Error ? err.message : 'Unable to reach AI Router.';
+   779→      setErrorMsg(msg);
+   780→      onAddLog({
+   781→        source: 'Router',
+   782→        level: 'error',
+   783→        message: msg,
+   784→      });
+   785→    } finally {
+   786→      setSending(false);
+   787→      setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
+   788→    }
+   789→  };
+   790→
+   791→  /* Enter sends, Shift+Enter inserts a newline */
+   792→  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+   793→    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+   794→      e.preventDefault();
+   795→      formRef.current?.requestSubmit();
+   796→    }
+   797→  };
+   798→
+   799→  return (
+   800→    <div className="flex h-full flex-col">
+   801→      {/* Messages Viewport */}
+   802→      <motion.div
+   803→        initial={reduced ? false : { opacity: 0, y: 6 }}
+   804→        animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   805→        transition={{ duration: 0.3, delay: 0.05, ease: [0.22, 1, 0.36, 1] }}
+   806→        className="min-h-0 flex-1 overflow-y-auto"
+   807→      >
+   808→        <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-6">
+   809→          {chat.messages.length === 0 ? (
+   810→            <div className="flex flex-col items-center pt-4">
+   811→              <div className="mb-6 flex flex-wrap items-center justify-center gap-2">
+   812→                <Chip tone="accent" dot>
+   813→                  {activeAgent?.name ?? 'CORTEX'}
+   814→                </Chip>
+   815→                <Chip tone="outline">{scopeLabel}</Chip>
+   816→              </div>
+   817→              <EmptyState
+   818→                icon={<MessageSquare className="h-5 w-5" strokeWidth={1.75} />}
+   819→                title="No messages yet"
+   820→                hint="Send a prompt to start the conversation."
+   821→              />
+   822→              <div className="mt-4 flex max-w-2xl flex-wrap justify-center gap-2 px-2">
+   823→                {SUGGESTED_PROMPTS.map((prompt) => (
+   824→                  <button
+   825→                    key={prompt}
+   826→                    type="button"
+   827→                    onClick={() => setInput(prompt)}
+   828→                    className="inline-flex max-w-full items-center rounded-full border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-600 transition-all duration-150 hover:border-emerald-400/70 hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300 dark:hover:border-emerald-500/50 dark:hover:text-white"
+   829→                  >
+   830→                    <span className="truncate">{prompt}</span>
+   831→                  </button>
+   832→                ))}
+   833→              </div>
+   834→            </div>
+   835→          ) : (
+   836→            chat.messages.map((msg) => (
+   837→              <motion.div
+   838→                key={msg.id}
+   839→                initial={reduced ? false : { opacity: 0, y: 6 }}
+   840→                animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   841→                transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+   842→                className={msg.role === 'user' ? 'flex flex-col items-end' : 'flex flex-col items-start'}
+   843→              >
+   844→                {msg.role === 'user' ? (
+   845→                  <>
+   846→                    <div className="max-w-[80%] rounded-2xl rounded-br-md bg-emerald-600 px-4 py-2.5 text-sm break-words text-white shadow-sm">
+   847→                      <div className="prose prose-sm prose-invert max-w-none">
+   848→                        <Markdown>{msg.content}</Markdown>
+   849→                      </div>
+   850→                    </div>
+   851→                    <span className="data-mono mt-1 pr-1 text-[10px] text-zinc-400 dark:text-zinc-500">
+   852→                      {formatTime(msg.timestamp)}
+   853→                    </span>
+   854→                  </>
+   855→                ) : (
+   856→                  <div className="flex w-full items-start gap-3">
+   857→                    <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+   858→                      <Bot className="h-4 w-4" strokeWidth={1.75} />
+   859→                    </span>
+   860→                    <div className="min-w-0 flex-1">
+   861→                      {/* Agent header: name + routed model + latency + timestamp */}
+   862→                      <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+   863→                        <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+   864→                          {msg.agentName ?? 'Assistant'}
+   865→                        </span>
+   866→                        <Chip tone="neutral" className="data-mono">
+   867→                          {msg.modelLabel ?? chat.modelId}
+   868→                        </Chip>
+   869→                        {msg.latencyMs !== undefined && (
+   870→                          <Chip tone="neutral" className="data-mono">
+   871→                            {msg.latencyMs}ms
+   872→                          </Chip>
+   873→                        )}
+   874→                        <span className="data-mono text-[10px] text-zinc-400 dark:text-zinc-500">
+   875→                          {formatTime(msg.timestamp)}
+   876→                        </span>
+   877→                      </div>
+   878→                      <div className="rounded-2xl rounded-tl-md bg-zinc-100 px-4 py-3 break-words dark:bg-zinc-800/60">
+   879→                        <div className="prose prose-sm max-w-none dark:prose-invert">
+   880→                          <Markdown>{msg.content}</Markdown>
+   881→                        </div>
+   882→
+   883→                        {msg.citations && msg.citations.length > 0 && (
+   884→                          <div className="mt-3 border-t border-zinc-200/70 pt-2.5 dark:border-zinc-700/60">
+   885→                            <div className="micro-label mb-1.5">Sources</div>
+   886→                            <div className="flex flex-wrap gap-1.5">
+   887→                              {msg.citations.map((cit) => (
+   888→                                <button
+   889→                                  key={cit.id}
+   890→                                  type="button"
+   891→                                  onClick={() => {
+   892→                                    if (cit.sourceType === 'brain') {
+   893→                                      onNavigate('knowledge', {
+   894→                                        knowledgeTab: 'brain',
+   895→                                        inspector: { kind: 'brain', itemId: cit.id },
+   896→                                      });
+   897→                                    } else if (cit.sourceType === 'wiki') {
+   898→                                      onNavigate('knowledge', {
+   899→                                        knowledgeTab: 'wiki',
+   900→                                        inspector: { kind: 'wiki', pageId: cit.id },
+   901→                                      });
+   902→                                    } else {
+   903→                                      onNavigate('knowledge', {
+   904→                                        knowledgeTab: 'graph',
+   905→                                        inspector: { kind: 'node', nodeId: cit.id },
+   906→                                      });
+   907→                                    }
+   908→                                  }}
+   909→                                  className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white/70 px-2 py-0.5 text-[11px] font-medium text-zinc-600 transition-colors duration-150 hover:border-emerald-400/70 hover:text-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 dark:border-zinc-700 dark:bg-zinc-900/50 dark:text-zinc-300 dark:hover:border-emerald-500/50 dark:hover:text-emerald-300"
+   910→                                >
+   911→                                  <CitationIcon sourceType={cit.sourceType} />
+   912→                                  <span className="max-w-[180px] truncate">{cit.title}</span>
+   913→                                  <span className="data-mono text-[10px] text-zinc-400 dark:text-zinc-500">
+   914→                                    {cit.score.toFixed(2)}
+   915→                                  </span>
+   916→                                </button>
+   917→                              ))}
+   918→                            </div>
+   919→                          </div>
+   920→                        )}
+   921→                      </div>
+   922→                    </div>
+   923→                  </div>
+   924→                )}
+   925→              </motion.div>
+   926→            ))
+   927→          )}
+   928→
+   929→          {/* Typing / routing indicator */}
+   930→          {sending && (
+   931→            <motion.div
+   932→              initial={reduced ? false : { opacity: 0, y: 6 }}
+   933→              animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   934→              transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+   935→              className="flex items-start gap-3"
+   936→              aria-live="polite"
+   937→            >
+   938→              <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+   939→                <Bot className="h-4 w-4" strokeWidth={1.75} />
+   940→              </span>
+   941→              <div className="min-w-0">
+   942→                <div className="mb-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+   943→                  {activeAgent?.name ?? 'Assistant'}
+   944→                </div>
+   945→                <div className="inline-flex items-center gap-3 rounded-2xl rounded-tl-md bg-zinc-100 px-4 py-3 dark:bg-zinc-800/60">
+   946→                  <span className="flex items-center gap-1" aria-hidden="true">
+   947→                    {[0, 1, 2].map((i) => (
+   948→                      <motion.span
+   949→                        key={i}
+   950→                        className="h-1.5 w-1.5 rounded-full bg-zinc-400 dark:bg-zinc-500"
+   951→                        initial={false}
+   952→                        animate={reduced ? { opacity: 0.6 } : { opacity: [0.3, 1, 0.3] }}
+   953→                        transition={
+   954→                          reduced
+   955→                            ? { duration: 0.2 }
+   956→                            : { duration: 1, repeat: Infinity, delay: i * 0.18, ease: 'easeInOut' }
+   957→                        }
+   958→                      />
+   959→                    ))}
+   960→                  </span>
+   961→                  <span className="text-xs text-zinc-500 dark:text-zinc-400">
+   962→                    Routing request through {activeAgent?.name ?? 'Assistant'} and Knowledge
+   963→                    Engine...
+   964→                  </span>
+   965→                </div>
+   966→              </div>
+   967→            </motion.div>
+   968→          )}
+   969→
+   970→          {errorMsg && (
+   971→            <motion.div
+   972→              initial={reduced ? false : { opacity: 0, y: 6 }}
+   973→              animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   974→              transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+   975→              role="alert"
+   976→              className="flex items-start gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2.5 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+   977→            >
+   978→              <TriangleAlert className="mt-px h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+   979→              <span className="leading-relaxed">{errorMsg}</span>
+   980→            </motion.div>
+   981→          )}
+   982→          <div ref={endRef} />
+   983→        </div>
+   984→      </motion.div>
+   985→
+   986→      {/* Premium Bottom Composer */}
+   987→      <motion.form
+   988→        ref={formRef}
+   989→        onSubmit={handleSend}
+   990→        initial={reduced ? false : { opacity: 0, y: 6 }}
+   991→        animate={reduced ? undefined : { opacity: 1, y: 0 }}
+   992→        transition={{ duration: 0.3, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
+   993→        className="shrink-0 border-t border-zinc-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/70 sm:px-6"
+   994→      >
+   995→        <div className="mx-auto w-full max-w-3xl">
+   996→          <Card className="p-2 shadow-xs transition-[border-color,box-shadow] focus-within:border-emerald-500/60 focus-within:ring-2 focus-within:ring-emerald-500/15">
+   997→            {/* Active Selection Chips */}
+   998→            {hasAttachments && (
+   999→              <motion.div
+  1000→                initial={reduced ? false : { height: 0, opacity: 0 }}
+  1001→                animate={reduced ? undefined : { height: 'auto', opacity: 1 }}
+  1002→                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+  1003→                className="flex flex-wrap items-center gap-1.5 border-b border-zinc-100 px-2 pb-2 pt-1 dark:border-zinc-800"
+  1004→              >
+  1005→                {shellMode && (
+  1006→                  <AttachmentChip
+  1007→                    tone="warning"
+  1008→                    icon={<Terminal className="h-3 w-3" strokeWidth={1.75} />}
+  1009→                    label="Shell Mode"
+  1010→                    onRemove={() => setShellMode(false)}
+  1011→                  />
+  1012→                )}
+  1013→                {browserMode && (
+  1014→                  <AttachmentChip
+  1015→                    tone="accent"
+  1016→                    icon={<Globe className="h-3 w-3" strokeWidth={1.75} />}
+  1017→                    label="Browser Mode"
+  1018→                    onRemove={() => setBrowserMode(false)}
+  1019→                  />
+  1020→                )}
+  1021→                {selectedTools.map((tool) => (
+  1022→                  <AttachmentChip
+  1023→                    key={tool}
+  1024→                    tone="accent"
+  1025→                    icon={<Zap className="h-3 w-3" strokeWidth={1.75} />}
+  1026→                    label={tool}
+  1027→                    onRemove={() => setSelectedTools(selectedTools.filter((x) => x !== tool))}
+  1028→                  />
+  1029→                ))}
+  1030→                {selectedSkills.map((skill) => (
+  1031→                  <AttachmentChip
+  1032→                    key={skill}
+  1033→                    tone="neutral"
+  1034→                    icon={<Sparkles className="h-3 w-3" strokeWidth={1.75} />}
+  1035→                    label={skill}
+  1036→                    onRemove={() => setSelectedSkills(selectedSkills.filter((x) => x !== skill))}
+  1037→                  />
+  1038→                ))}
+  1039→                {selectedPlugins.map((plugin) => (
+  1040→                  <AttachmentChip
+  1041→                    key={plugin}
+  1042→                    tone="outline"
+  1043→                    icon={<Plug className="h-3 w-3" strokeWidth={1.75} />}
+  1044→                    label={plugin}
+  1045→                    onRemove={() =>
+  1046→                      setSelectedPlugins(selectedPlugins.filter((x) => x !== plugin))
+  1047→                    }
+  1048→                  />
+  1049→                ))}
+  1050→              </motion.div>
+  1051→            )}
+  1052→
+  1053→            {/* Textarea */}
+  1054→            <label htmlFor="cortex-chat-composer" className="sr-only">
+  1055→              Message input
+  1056→            </label>
+  1057→            <textarea
+  1058→              id="cortex-chat-composer"
+  1059→              ref={textareaRef}
+  1060→              rows={1}
+  1061→              value={input}
+  1062→              onChange={(e) => setInput(e.target.value)}
+  1063→              onKeyDown={handleTextareaKeyDown}
+  1064→              placeholder={
+  1065→                shellMode
+  1066→                  ? 'Enter shell command or ask about a command...'
+  1067→                  : browserMode
+  1068→                    ? 'Describe the browser task to automate...'
+  1069→                    : `Message ${activeAgent?.name ?? 'CORTEX'} (${activeProject ? activeProject.name : 'Global Workspace'})...`
+  1070→              }
+  1071→              className={cx(
+  1072→                'max-h-40 w-full resize-none bg-transparent px-2.5 py-3 leading-6 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500',
+  1073→                (shellMode || browserMode) && 'font-mono text-xs'
+  1074→              )}
+  1075→            />
+  1076→
+  1077→            {/* Bottom Controls Row */}
+  1078→            <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-1 pt-1 pb-1">
+  1079→              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+  1080→                <ComposerPlusMenu
+  1081→                  state={state}
+  1082→                  chatMode={chat.mode}
+  1083→                  onSelectMode={(mode) => onUpdateChat(chat.id, (prev) => ({ ...prev, mode }))}
+  1084→                  selectedTools={selectedTools}
+  1085→                  setSelectedTools={setSelectedTools}
+  1086→                  selectedSkills={selectedSkills}
+  1087→                  setSelectedSkills={setSelectedSkills}
+  1088→                  selectedPlugins={selectedPlugins}
+  1089→                  setSelectedPlugins={setSelectedPlugins}
+  1090→                  shellMode={shellMode}
+  1091→                  setShellMode={setShellMode}
+  1092→                  browserMode={browserMode}
+  1093→                  setBrowserMode={setBrowserMode}
+  1094→                />
+  1095→
+  1096→                <ModelPicker
+  1097→                  currentModelId={chat.modelId}
+  1098→                  onSelectModel={(id) => onUpdateChat(chat.id, (prev) => ({ ...prev, modelId: id }))}
+  1099→                />
+  1100→
+  1101→                <AgentPicker
+  1102→                  agents={state.agents}
+  1103→                  currentAgentId={chat.agentId}
+  1104→                  onSelectAgent={(id) => onUpdateChat(chat.id, (prev) => ({ ...prev, agentId: id }))}
+  1105→                />
+  1106→
+  1107→                <ProjectPicker
+  1108→                  projects={state.projects}
+  1109→                  currentProjectId={chat.projectId}
+  1110→                  onSelectProject={(projectId) =>
+  1111→                    onUpdateChat(chat.id, (prev) => ({ ...prev, projectId }))
+  1112→                  }
+  1113→                />
+  1114→              </div>
+  1115→
+  1116→              <div className="ml-auto flex items-center gap-2">
+  1117→                {/* Scope-mode indicator — Brain/Wiki modes live outside the primary segmented control */}
+  1118→                {(chat.mode === 'brain' || chat.mode === 'wiki') && (
+  1119→                  <Chip tone="warning">
+  1120→                    {chat.mode === 'brain' ? (
+  1121→                      <Brain className="h-3 w-3" strokeWidth={1.75} />
+  1122→                    ) : (
+  1123→                      <BookOpen className="h-3 w-3" strokeWidth={1.75} />
+  1124→                    )}
+  1125→                    {chat.mode === 'brain' ? 'Brain Only' : 'Wiki Only'}
+  1126→                    <button
+  1127→                      type="button"
+  1128→                      onClick={() => onUpdateChat(chat.id, (prev) => ({ ...prev, mode: 'new' }))}
+  1129→                      aria-label="Exit scope mode back to Standard"
+  1130→                      className="rounded p-0.5 transition-colors hover:bg-black/5 hover:text-rose-500 dark:hover:bg-white/10"
+  1131→                    >
+  1132→                      <X className="h-3 w-3" strokeWidth={2} />
+  1133→                    </button>
+  1134→                  </Chip>
+  1135→                )}
+  1136→                {/* Compact mode switcher — sm and up; every mode remains reachable via the "+" menu */}
+  1137→                <div className="hidden sm:block">
+  1138→                  <Segmented
+  1139→                    items={CHAT_MODES}
+  1140→                    value={chat.mode}
+  1141→                    onChange={(mode) => onUpdateChat(chat.id, (prev) => ({ ...prev, mode }))}
+  1142→                    ariaLabel="Chat mode"
+  1143→                  />
+  1144→                </div>
+  1145→
+  1146→                {/* RAG knowledge toggle — labeled switch, self-describing on every breakpoint */}
+  1147→                <button
+  1148→                  type="button"
+  1149→                  role="switch"
+  1150→                  aria-checked={useRag}
+  1151→                  aria-label="RAG knowledge context"
+  1152→                  onClick={() => setUseRag((v) => !v)}
+  1153→                  className={cx(
+  1154→                    'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70',
+  1155→                    useRag
+  1156→                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:border-emerald-500/40 dark:bg-emerald-400/10 dark:text-emerald-300 dark:hover:bg-emerald-400/15'
+  1157→                      : 'border-zinc-200 bg-white text-zinc-500 hover:border-zinc-300 hover:text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:border-zinc-700 dark:hover:text-zinc-200'
+  1158→                  )}
+  1159→                >
+  1160→                  <Brain className="h-3.5 w-3.5" strokeWidth={1.75} />
+  1161→                  <span>RAG</span>
+  1162→                  <span className={useRag ? 'text-emerald-600 dark:text-emerald-400' : 'text-zinc-400 dark:text-zinc-500'}>
+  1163→                    {useRag ? 'On' : 'Off'}
+  1164→                  </span>
+  1165→                </button>
+  1166→
+  1167→                <Button
+  1168→                  type="submit"
+  1169→                  variant="primary"
+  1170→                  size="sm"
+  1171→                  disabled={sending || !input.trim()}
+  1172→                  className="min-w-[76px]"
+  1173→                >
+  1174→                  {sending ? (
+  1175→                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+  1176→                  ) : (
+  1177→                    <Send className="h-3.5 w-3.5" strokeWidth={1.75} />
+  1178→                  )}
+  1179→                  {sending ? 'Sending' : 'Send'}
+  1180→                </Button>
+  1181→              </div>
+  1182→            </div>
+  1183→
+  1184→            {/* Keyboard Hints — inside the card for cohesion; hidden on touch-size viewports */}
+  1185→            <div className="hidden items-center justify-center gap-3 border-t border-zinc-100 px-1 pb-0.5 pt-1.5 text-[10px] text-zinc-400 sm:flex dark:border-zinc-800 dark:text-zinc-500">
+  1186→              <span className="flex items-center gap-1">
+  1187→                <Kbd>Enter</Kbd> send
+  1188→              </span>
+  1189→              <span className="flex items-center gap-1">
+  1190→                <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> newline
+  1191→              </span>
+  1192→            </div>
+  1193→          </Card>
+  1194→        </div>
+  1195→      </motion.form>
+  1196→    </div>
+  1197→  );
+  1198→}
+  1199→
