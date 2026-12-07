@@ -6,9 +6,25 @@ const COLORS:any = {Decision:'#22d3ee',Requirement:'#a78bfa',Fix:'#4ade80',Error
 
 export function KnowledgeGraph({nodes,links,onSelect}:{nodes:any[],links:any[],onSelect:(id:string)=>void}){
   const ref = useRef<HTMLDivElement>(null)
+  const chartRef = useRef<echarts.ECharts | null>(null)
+  const onSelectRef = useRef(onSelect)
+  useEffect(() => { onSelectRef.current = onSelect }, [onSelect])
+
+  // Init once; reuse instance across data refreshes (no dispose/init churn per poll).
   useEffect(()=>{
     if(!ref.current) return
     const chart = echarts.init(ref.current, 'dark')
+    chartRef.current = chart
+    chart.on('click',(p:any)=>{ if(p.data?.id) onSelectRef.current(p.data.id) })
+    const h=()=>chart.resize()
+    window.addEventListener('resize',h)
+    return ()=>{ window.removeEventListener('resize',h); chart.dispose(); chartRef.current=null }
+  },[])
+
+  // Data updates only.
+  useEffect(()=>{
+    const chart = chartRef.current
+    if(!chart) return
     chart.setOption({
       backgroundColor:'transparent',
       tooltip:{formatter:(p:any)=>`${p.data.type||''}<br/><b>${p.data.full?.slice(0,120)||p.name}</b>`},
@@ -22,9 +38,7 @@ export function KnowledgeGraph({nodes,links,onSelect}:{nodes:any[],links:any[],o
         categories:Object.keys(COLORS).map(c=>({name:c}))
       }]
     })
-    chart.on('click',(p:any)=>{if(p.data?.id) onSelect(p.data.id)})
-    const h=()=>chart.resize(); window.addEventListener('resize',h)
-    return ()=>{window.removeEventListener('resize',h); chart.dispose()}
   },[nodes,links])
-  return <div ref={ref} style={{height:520,width:'100%'}}/>
+
+  return <div ref={ref} style={{height:520,width:'100%'}} role="img" aria-label="Memory knowledge graph"/>
 }

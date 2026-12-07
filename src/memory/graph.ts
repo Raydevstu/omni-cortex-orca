@@ -29,9 +29,12 @@ export async function remember(m: MemoryWrite) {
 }
 
 export async function recall(query: string, opts: { scope?: string; k?: number } = {}) {
-  const db = getDB(); const k = opts.k || 8;
+  const db = getDB();
+  const k = Math.min(Math.max(opts.k || 8, 1), 50);
   const [qemb] = await embedTexts([query]);
-  const all = db.prepare(`SELECT * FROM nodes ${opts.scope ? `WHERE scope='${opts.scope}'` : ''} LIMIT 2000`).all() as any[];
+  const all = (opts.scope
+    ? db.prepare(`SELECT * FROM nodes WHERE scope=? LIMIT 2000`).all(opts.scope)
+    : db.prepare(`SELECT * FROM nodes LIMIT 2000`).all()) as any[];
   const scored = all.map(n => {
     let s = 0;
     try { s += cos(qemb, JSON.parse(n.embedding || '[]')) * 0.7; } catch { }

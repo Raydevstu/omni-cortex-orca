@@ -16,8 +16,12 @@ export function ProviderSwitcher(){
 
   async function runTest(){
     setTest('...')
-    const r = await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task,prompt:'Say OK + your model id',provider,model})}).then(r=>r.json())
-    setTest(`[${r.via} ${r.ms}ms] ${r.text?.slice(0,120)}`)
+    try{
+      const res = await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task,prompt:'Say OK + your model id',provider,model})})
+      const r = await res.json()
+      if(!res.ok) throw new Error(r.error || `HTTP ${res.status}`)
+      setTest(`[${r.via} ${r.ms}ms] ${(r.text||'').slice(0,120)}`)
+    }catch(e){ setTest(`error: ${e instanceof Error ? e.message : 'route test failed'}`) }
   }
 
   return <Card className="p-4 space-y-3 bg-white/[0.03] border-white/10">
