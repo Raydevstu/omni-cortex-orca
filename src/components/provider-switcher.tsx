@@ -38,7 +38,7 @@ export function ProviderSwitcher(){
     </div>
     <Select value={task} onValueChange={setTask}>
       <SelectTrigger><SelectValue/></SelectTrigger>
-      <SelectContent>{['draft','plan','code','review','reasoning','embed','research'].map(t=><SelectItem key={t} value={t}>{t}</SelectItem>)}</SelectContent>
+      <SelectContent>{['draft','plan','code','review','reasoning'].map(t=><SelectItem key={t} value={t}>{t}</SelectItem>)}</SelectContent>
     </Select>
     {cfg && <div className="flex gap-2 flex-wrap">
       <Badge variant="outline">budget ${cfg.usage.usd}/${cfg.usage.budget}</Badge>

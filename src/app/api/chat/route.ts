@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { checkTrustedRequest } from '@/lib/auth';
+import { apiGuard, checkTrustedRequest } from '@/lib/auth';
 import { resolveServerModel, runLlmCompletion } from '@/lib/llm';
 import { redactSecretsInText } from '@/lib/privacy-redactor';
 import { routeChat } from '@/providers/router';
@@ -38,6 +38,8 @@ export async function POST(req: NextRequest) {
       if (!['draft','plan','code','review','reasoning'].includes(task)) {
         return NextResponse.json({ error: 'task must be draft|plan|code|review|reasoning' }, { status: 400 });
       }
+      const gate = await apiGuard(req, { mutation: true });
+      if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status });
       const preferred = body.provider && body.model ? { provider: body.provider, model: body.model } : undefined;
       const r = await routeChat(task, redactSecretsInText(body.prompt).text, { preferred });
       return NextResponse.json({ text: r.text, via: r.via, ms: r.ms ?? Date.now() - startedAt });
