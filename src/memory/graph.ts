@@ -9,6 +9,36 @@ function cos(a: number[], b: number[]) {
   return dot / ((Math.sqrt(na) * Math.sqrt(nb)) || 1);
 }
 
+/**
+ * Deterministic entity extractor for memory graph nodes.
+ * Targets high-signal patterns: file paths, error codes, and PascalCase identifiers.
+ * No LLM calls required; keeps background tasks fast and cheap.
+ */
+export function extractEntities(text: string): string[] {
+  const entities = new Set<string>();
+
+  // 1. File paths with optional line numbers (e.g., src/app/api/route.ts:42, package.json)
+  const fileRegex = /(?:[\w\-./]+\/)+[\w\-]+\.\w+(?::\d+)?/g;
+  const fileMatches = text.match(fileRegex) || [];
+  fileMatches.forEach((m) => entities.add(m));
+
+  // 2. Error codes (e.g., TS2304, ECONNREFUSED, ENOENT, EACCES)
+  const errorRegex = /\b(?:TS\d{4}|E[A-Z0-9_]+)\b/g;
+  const errorMatches = text.match(errorRegex) || [];
+  errorMatches.forEach((m) => entities.add(m));
+
+  // 3. PascalCase identifiers (likely Components, Classes, or Types, e.g., KnowledgePage, NextRequest)
+  // Minimum length of 3 to avoid noise like "A" or "Id"
+  const pascalRegex = /\b[A-Z][a-zA-Z0-9]{2,}\b/g;
+  const pascalMatches = text.match(pascalRegex) || [];
+  pascalMatches.forEach((m) => entities.add(m));
+
+  // Convert to array, sort by length (longer/more specific matches first), and limit to top 10
+  return Array.from(entities)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 10);
+}
+
 export async function remember(m: MemoryWrite) {
   const db = getDB(); const id = 'm_' + nanoid(8);
   const [emb] = await embedTexts([m.content]);
@@ -72,5 +102,12 @@ export function neighbors(id: string, opts: { owner?: boolean } = {}) {
 
 // App-building helpers
 export const rememberDecision = (c: string, cites: string[] = [], entities: string[] = []) => remember({ scope: 'project', type: 'Decision', content: c, cites, entities });
-export const rememberErrorFix = (err: string, fix: string, cites: string[] = []) => remember({ scope: 'project', type: 'Fix', content: `ERR: ${err} => FIX: ${fix}`, cites, entities: err.split(/\W+/).slice(0, 6) });
+export const rememberErrorFix = (err: string, fix: string, cites: string[] = []) =>
+  remember({
+    scope: 'project',
+    type: 'Fix',
+    content: `ERR: ${err} => FIX: ${fix}`,
+    cites,
+    entities: extractEntities(`${err} ${fix}`),
+  });
 export const rememberRequirement = (c: string, cites: string[] = []) => remember({ scope: 'project', type: 'Requirement', content: c, cites });
