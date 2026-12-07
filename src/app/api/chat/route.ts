@@ -40,6 +40,9 @@ export async function POST(req: NextRequest) {
       }
       const gate = await apiGuard(req, { mutation: true });
       if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status });
+      if (!gate.user) {
+        return NextResponse.json({ error: 'Authentication required — sign in to use provider routing' }, { status: 401 });
+      }
       const preferred = body.provider && body.model ? { provider: body.provider, model: body.model } : undefined;
       const r = await routeChat(task, redactSecretsInText(body.prompt).text, { preferred });
       return NextResponse.json({ text: r.text, via: r.via, ms: r.ms ?? Date.now() - startedAt });
