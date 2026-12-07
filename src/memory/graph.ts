@@ -28,13 +28,14 @@ export async function remember(m: MemoryWrite) {
   return id;
 }
 
-export async function recall(query: string, opts: { scope?: string; k?: number } = {}) {
+export async function recall(query: string, opts: { scope?: string; k?: number; owner?: boolean } = {}) {
   const db = getDB();
   const k = Math.min(Math.max(opts.k || 8, 1), 50);
   const [qemb] = await embedTexts([query]);
+  const sessionFilter = opts.owner ? '' : `AND scope != 'session'`;
   const all = (opts.scope
-    ? db.prepare(`SELECT * FROM nodes WHERE scope=? LIMIT 2000`).all(opts.scope)
-    : db.prepare(`SELECT * FROM nodes LIMIT 2000`).all()) as any[];
+    ? db.prepare(`SELECT * FROM nodes WHERE scope=? ${sessionFilter} LIMIT 2000`).all(opts.scope)
+    : db.prepare(`SELECT * FROM nodes WHERE 1=1 ${sessionFilter} LIMIT 2000`).all()) as any[];
   const scored = all.map(n => {
     let s = 0;
     try { s += cos(qemb, JSON.parse(n.embedding || '[]')) * 0.7; } catch { }
@@ -63,7 +64,11 @@ export async function recall(query: string, opts: { scope?: string; k?: number }
 
 export function forget(id: string) { const db = getDB(); db.prepare(`DELETE FROM nodes WHERE id=?`).run(id); db.prepare(`DELETE FROM edges WHERE src=? OR dst=?`).run(id, id); }
 export function promote(id: string) { const db = getDB(); db.prepare(`UPDATE nodes SET scope='global', type='Pattern' WHERE id=?`).run(id); }
-export function neighbors(id: string) { const db = getDB(); return db.prepare(`SELECT n.*, e.rel FROM edges e JOIN nodes n ON n.id=CASE WHEN e.src=? THEN e.dst ELSE e.src END WHERE e.src=? OR e.dst=?`).all(id, id, id); }
+export function neighbors(id: string, opts: { owner?: boolean } = {}) {
+  const db = getDB()
+  const sessionFilter = opts.owner ? '' : `AND n.scope != 'session'`
+  return db.prepare(`SELECT n.*, e.rel FROM edges e JOIN nodes n ON n.id=CASE WHEN e.src=? THEN e.dst ELSE e.src END WHERE (e.src=? OR e.dst=?) ${sessionFilter}`).all(id, id, id)
+}
 
 // App-building helpers
 export const rememberDecision = (c: string, cites: string[] = [], entities: string[] = []) => remember({ scope: 'project', type: 'Decision', content: c, cites, entities });
