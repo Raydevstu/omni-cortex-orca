@@ -15,7 +15,7 @@ export async function GET(req: NextRequest, {params}:{params:Promise<{id:string}
   if (!gate.user && node.scope === 'session') {
     return NextResponse.json({ error: 'Node not found' }, { status: 404 })
   }
-  return NextResponse.json({node, neighbors: neighbors(id, { owner: !!gate.user })})
+  return NextResponse.json({node, neighbors: await neighbors(id, { owner: !!gate.user })})
 }
 
 export async function POST(req: NextRequest, {params}:{params:Promise<{id:string}>}){
