@@ -40,16 +40,20 @@
     "node_modules",
     "upload",
     "examples",
-    "skills",
     "tool-results",
     "mini-services",
     "download",
     "tests",
+    // scripts/ contains pre-existing broken verification harnesses
+    // (imports @/lib/runtime/delegation, @/lib/runtime/redact that don't exist).
+    // Excluded so tsc --noEmit reflects app code only; run scripts separately.
     "scripts",
+    // Untracked local Svelte migration artifacts (index.ts imports .svelte files).
+    // Tracked .tsx files (badge.tsx, button.tsx, etc.) are NOT affected.
+    "worktrees",
     "src/components/ui/badge",
     "src/components/ui/button",
     "src/components/ui/dropdown-menu",
-    "src/components/ui/navigation-menu",
-    "worktrees"
+    "src/components/ui/navigation-menu"
   ]
 }

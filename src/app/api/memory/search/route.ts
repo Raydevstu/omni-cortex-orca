@@ -29,7 +29,7 @@ export async function GET(req: NextRequest){
     try{
       const nb = neighbors(h.id) as any[]
       for(const n of nb.slice(0,6)){
-        if(!nodesMap.has(n.id)) nodesMap.set(n.id,{id:n.id,name:(n.content||'').slice(0,42),full:n.content,type:n.type,scope:h.scope,cites:safeCites(n.cites),score:0.5})
+        if(!nodesMap.has(n.id)) nodesMap.set(n.id,{id:n.id,name:(n.content||'').slice(0,42),full:n.content,type:n.type,scope:n.scope,cites:safeCites(n.cites),score:0.5})
         links.push({source:h.id,target:n.id,rel:n.rel||'LINK'})
       }
     }catch{}
