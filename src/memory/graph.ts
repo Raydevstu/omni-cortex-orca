@@ -28,37 +28,123 @@ export async function remember(m: MemoryWrite) {
   return id;
 }
 
-export async function recall(query: string, opts: { scope?: string; k?: number; owner?: boolean } = {}) {
+export async function recall(query: string, opts: { scope?: string; k?: number; since?: number; owner?: boolean } = {}) {
   const db = getDB();
   const k = Math.min(Math.max(opts.k || 8, 1), 50);
   const [qemb] = await embedTexts([query]);
-  const sessionFilter = opts.owner ? '' : `AND scope != 'session'`;
-  const all = (opts.scope
-    ? db.prepare(`SELECT * FROM nodes WHERE scope=? ${sessionFilter} LIMIT 2000`).all(opts.scope)
-    : db.prepare(`SELECT * FROM nodes WHERE 1=1 ${sessionFilter} LIMIT 2000`).all()) as any[];
-  const scored = all.map(n => {
-    let s = 0;
-    try { s += cos(qemb, JSON.parse(n.embedding || '[]')) * 0.7; } catch { }
-    if (n.content.toLowerCase().includes(query.toLowerCase().slice(0, 12))) s += 0.3;
-    const ageDays = (Date.now() - n.updated_at) / 86400000;
-    s *= Math.exp(-ageDays / 45 * 0.3); // decay
-    s += Math.min(n.usage_count * 0.02, 0.15); // reuse boost
-    return { n, s };
-  }).sort((a, b) => b.s - a.s).slice(0, 20);
+  const now = Date.now();
 
-  // 1-hop graph expand
-  const ids = new Set(scored.map(x => x.n.id));
-  const extra: any[] = [];
+  // Session scope filter: non-owners cannot see session-scoped nodes
+  const sessionFilter = opts.owner ? '' : `AND n.scope != 'session'`;
+  const scopeCondition = opts.scope ? `AND n.scope = ?` : '';
+  const sinceCondition = opts.since ? `AND n.updated_at > ?` : '';
+
+  // Build FTS5 query with prefix matching (e.g. "rotat*" matches "rotate", "rotation")
+  const ftsTerms = query.split(/\s+/).filter(Boolean).map((term) => `${term}*`);
+  const ftsQuery = ftsTerms.length > 0 ? ftsTerms.join(' ') : query;
+
+  // 1. FTS5 Hybrid Retrieval: Fetch top 100 candidates by text relevance (BM25)
+  // Query nodes_fts directly for matching rowids, then fetch full node data.
+  // `since` limits candidates to nodes created/updated after the given timestamp.
+  let candidates: any[] = [];
+  if (ftsTerms.length > 0) {
+    try {
+      const ftsRows = db
+        .prepare(`SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY rank LIMIT 100`)
+        .all([ftsQuery]) as { rowid: number }[];
+
+      if (ftsRows.length > 0) {
+        const rowids = ftsRows.map((r) => r.rowid);
+        const placeholders = rowids.map(() => '?').join(',');
+        const sql = `
+          SELECT n.id, n.scope, n.project, n.type, n.content, n.entities, n.cites, n.embedding, n.created_at, n.updated_at, n.usage_count, n.last_used
+          FROM nodes n
+          WHERE n.rowid IN (${placeholders}) ${sessionFilter} ${scopeCondition} ${sinceCondition}
+        `;
+        const ftsParams: any[] = [...rowids];
+        if (opts.scope) ftsParams.push(opts.scope);
+        if (opts.since) ftsParams.push(opts.since);
+        candidates = db.prepare(sql).all(ftsParams) as any[];
+      }
+    } catch {
+      // FTS5 query failed (e.g. invalid syntax like "@#$"); fall through to fallback below
+    }
+  }
+
+  // Fallback: if FTS5 returns nothing or fails (e.g. punctuation-only query), fall back to updated-at fetch
+  if (candidates.length === 0) {
+    const sql = `SELECT * FROM nodes n WHERE 1=1 ${sessionFilter} ${scopeCondition} ${sinceCondition} ORDER BY n.updated_at DESC LIMIT 200`;
+    const params: any[] = [];
+    if (opts.scope) params.push(opts.scope);
+    if (opts.since) params.push(opts.since);
+    candidates = db.prepare(sql).all(params) as any[];
+  }
+
+  const nodesToScore = candidates;
+
+  // 2. In-memory scoring (cosine + decay + reuse boost) on the highly relevant FTS5 candidates
+  const scored = nodesToScore.map((n: any) => {
+    let s = 0;
+    try {
+      const nEmb = JSON.parse(n.embedding || '[]') as number[];
+      s += cos(qemb, nEmb) * 0.7; // Vector similarity weight
+    } catch {
+      // Ignore parse errors
+    }
+
+    // Substring match bonus (FTS5 likely already matched this, but keeps scoring consistent)
+    if (n.content.toLowerCase().includes(query.toLowerCase().slice(0, 12))) {
+      s += 0.3;
+    }
+
+    const ageDays = (now - n.updated_at) / 86400000;
+    s *= Math.exp(-ageDays / 45 * 0.3); // Recency decay
+    s += Math.min(n.usage_count * 0.02, 0.15); // Reuse boost
+
+    return { n, s };
+  }).sort((a: any, b: any) => b.s - a.s).slice(0, 20);
+
+  // 3. 1-hop graph expand
+  const ids = new Set(scored.map((x: any) => x.n.id));
+  const extra: { n: any; s: number }[] = [];
+
   for (const s of scored.slice(0, 5)) {
     const e = db.prepare(`SELECT dst FROM edges WHERE src=? UNION SELECT src FROM edges WHERE dst=?`).all(s.n.id, s.n.id) as any[];
-    for (const r of e) { if (!ids.has(r.dst || r.src)) { const n = db.prepare(`SELECT * FROM nodes WHERE id=?`).get(r.dst || r.src) as any; if (n) extra.push({ n, s: s.s * 0.6 }); } }
+    for (const r of e) {
+      const neighborId = r.dst || r.src;
+      if (!ids.has(neighborId)) {
+        const n = db.prepare(`SELECT * FROM nodes WHERE id=?`).get(neighborId) as any;
+        if (n) {
+          extra.push({ n, s: s.s * 0.6 });
+          ids.add(neighborId);
+        }
+      }
+    }
   }
-  const merged = [...scored, ...extra].sort((a, b) => b.s - a.s).slice(0, k);
-  // touch usage
-  for (const m of merged) db.prepare(`UPDATE nodes SET usage_count=usage_count+1, last_used=? WHERE id=?`).run(Date.now(), m.n.id);
-  // trim to ~4k tokens
-  let chars = 0; const out: any[] = [];
-  for (const m of merged) { chars += m.n.content.length; if (chars > 16000) break; out.push({ id: m.n.id, type: m.n.type, scope: m.n.scope, content: m.n.content, cites: JSON.parse(m.n.cites || '[]'), score: +m.s.toFixed(3) }); }
+
+  const merged = [...scored, ...extra].sort((a: any, b: any) => b.s - a.s).slice(0, k);
+
+  // 4. Touch usage
+  for (const m of merged) {
+    db.prepare(`UPDATE nodes SET usage_count=usage_count+1, last_used=? WHERE id=?`).run(Date.now(), m.n.id);
+  }
+
+  // 5. Trim to ~4k tokens (16000 chars)
+  let chars = 0;
+  const out: any[] = [];
+  for (const m of merged) {
+    chars += m.n.content.length;
+    if (chars > 16000) break;
+    out.push({
+      id: m.n.id,
+      type: m.n.type,
+      scope: m.n.scope,
+      content: m.n.content,
+      cites: JSON.parse(m.n.cites || '[]'),
+      updatedAt: m.n.updated_at, // Exposed for client-side delta tracking
+      score: +m.s.toFixed(3),
+    });
+  }
   return out;
 }
 

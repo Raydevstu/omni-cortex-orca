@@ -21,15 +21,53 @@ export function KnowledgePageClient(){
   const [loading,setLoading] = useState(true)
   const [error,setError] = useState<string|null>(null)
   const [mutating,setMutating] = useState(false)
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number>(0)
 
   async function load(query:string, silent=false){
     if(!silent) setLoading(true)
     try{
-      const res = await fetch(`/api/memory/search?q=${encodeURIComponent(query)}&k=12`)
+      const params = new URLSearchParams({ q: query, k: '12' })
+      if (silent && lastUpdatedAt > 0) {
+        params.set('since', String(lastUpdatedAt))
+      }
+      const res = await fetch(`/api/memory/search?${params.toString()}`)
       if(!res.ok){ const e = await res.json().catch(()=>({})); throw new Error(e.error || `HTTP ${res.status}`) }
-      setData(await res.json()); setError(null)
-    }catch(e){ setError(e instanceof Error ? e.message : 'Failed to load graph') }
-    finally{ if(!silent) setLoading(false) }
+      const newData = await res.json()
+
+      if (silent && lastUpdatedAt > 0 && newData.hits && newData.hits.length > 0) {
+        // DELTA MERGE: Append new nodes/links to existing graph (prevents ECharts flicker)
+        setData((prev: any) => {
+          const existingNodeIds = new Set(prev.graph.nodes.map((n: any) => n.id))
+          const existingLinkKeys = new Set(prev.graph.links.map((l: any) => `${l.source}-${l.target}-${l.rel}`))
+
+          const newNodes = newData.hits.filter((n: any) => !existingNodeIds.has(n.id))
+          const newLinks = (newData.graph?.links || []).filter((l: any) => !existingLinkKeys.has(`${l.source}-${l.target}-${l.rel}`))
+          const newHits = newData.hits.filter((h: any) => !prev.hits.some((ph: any) => ph.id === h.id))
+
+          return {
+            ...prev,
+            graph: {
+              nodes: [...prev.graph.nodes, ...newNodes],
+              links: [...prev.graph.links, ...newLinks],
+            },
+            hits: [...prev.hits, ...newHits],
+          }
+        })
+      } else {
+        // FULL REPLACEMENT: Initial load or new search query
+        setData(newData)
+      }
+
+      // Update the high-water mark for the next poll
+      if (newData.lastUpdatedAt) {
+        setLastUpdatedAt(newData.lastUpdatedAt)
+      }
+      setError(null)
+    }catch(e){ 
+      setError(e instanceof Error ? e.message : 'Failed to load graph') 
+    }finally{ 
+      if(!silent) setLoading(false) 
+    }
   }
   useEffect(()=>{load(q)},[])
   useEffect(()=>{ // live refresh when agents write (silent: no spinner flicker)
