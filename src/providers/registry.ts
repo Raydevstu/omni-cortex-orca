@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import yaml from 'yaml';
+import { decryptProviderKey } from '@/lib/crypto';
 
 export type ResolvedStep = { provider: string; model: string; baseUrl?: string; apiKey?: string; extraHeaders?: Record<string, string> };
 
@@ -40,7 +41,10 @@ export function resolveChain(cfg: any, task: string, opts: { offline?: boolean; 
     const model = rest.join(':');
     const pc = cfg.providers[prov];
     if (!pc) throw new Error(`unknown provider ${prov}`);
-    return { provider: prov, model, baseUrl: pc.baseUrl, apiKey: pc.apiKey, extraHeaders: pc.extraHeaders };
+    // Decrypt the API key on-the-fly. Plaintext placeholders (e.g. "ollama")
+    // pass through safely since decryptProviderKey returns them unchanged.
+    const decryptedKey = pc.apiKey ? decryptProviderKey(pc.apiKey) : undefined;
+    return { provider: prov, model, baseUrl: pc.baseUrl, apiKey: decryptedKey, extraHeaders: pc.extraHeaders };
   }).filter(s => {
     // skip empty-key paid providers, keep ollama/web fallback logic to router
     if (s.provider === 'openrouter' && !process.env.OPENROUTER_API_KEY) return false;
