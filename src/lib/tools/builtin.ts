@@ -110,3 +110,29 @@ registry.register({
     return { id: row.id, version: row.version };
   },
 });
+
+registry.register({
+  name: 'brain.remember',
+  description: 'Persist a key decision, pattern, error, fix, or requirement to the long-term memory graph. Use this to save critical context for future runs.',
+  risk: 'write',
+  scope: 'project',
+  input: z.object({
+    type: z.enum(['Decision', 'Pattern', 'Error', 'Fix', 'Requirement', 'File', 'API', 'Component', 'Project', 'UserPref']),
+    content: z.string().min(10).max(2000),
+    cites: z.array(z.string()).optional().describe('File paths with line numbers, e.g., ["src/app/api/chat/route.ts:42"]'),
+    entities: z.array(z.string()).optional().describe('Key technical terms, function names, or error codes mentioned'),
+    scope: z.enum(['global', 'project', 'session']).optional().default('project'),
+  }),
+  run: async (args, ctx) => {
+    const { remember } = await import('@/memory/graph');
+    const id = await remember({
+      scope: (args.scope as any) || 'project',
+      project: ctx.projectId || process.env.ORCA_PROJECT || 'default',
+      type: args.type,
+      content: args.content,
+      cites: args.cites || [],
+      entities: args.entities || [],
+    });
+    return { id, status: 'remembered' };
+  },
+});

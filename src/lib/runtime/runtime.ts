@@ -28,6 +28,7 @@ import { ModelAction, type RunnableAgent } from './types';
 import { loadRunnableAgent } from '@/lib/agents/load';
 import { extractJson } from '@/lib/llm';
 import { redactSecretsInText } from '@/lib/privacy-redactor';
+import { postRunMemoryWriteback } from './memory-writeback';
 
 const HARD_MAX_STEPS = 40;
 const GLOBAL_MAX_DEPTH = 3;
@@ -412,6 +413,12 @@ ${run.plan ? `Approved plan:\n${run.plan}` : ''}`;
         data: { status: 'succeeded', result: cleanResult, tokensUsed: tokens, costUsd: cost },
       });
       await recordLifecycle(runId, agent.id, 'run.succeeded', { tokens, costUsd: cost });
+
+      // P3: Trigger background memory write-back (fire-and-forget)
+      void postRunMemoryWriteback(runId, run.task, cleanResult, projectId).catch((err) => {
+        console.error(`[Runtime] Post-run memory write-back failed:`, err);
+      });
+
       return;
     }
 
