@@ -102,7 +102,7 @@
 </div>
 
 <script>
-const API_BASE = 'http://localhost:3000'
+const API_BASE = window.location.origin
 const $ = id => document.getElementById(id)
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[c]))
 const KCOLORS = {Decision:'#22d3ee',Requirement:'#a78bfa',Fix:'#4ade80',Error:'#ff2e63',Pattern:'#ffb020',File:'#38bdf8',Component:'#f472b6',API:'#2dd4bf'}
