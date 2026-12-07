@@ -10,7 +10,11 @@ async function fetchTimeout(url: string, init: any, ms: number) {
   finally { clearTimeout(t); }
 }
 
-export async function routeChat(task: 'draft' | 'plan' | 'code' | 'review' | 'reasoning', prompt: string, opts: { system?: string, offline?: boolean, maxTokens?: number, preferred?: { provider: string, model: string } } = {}) {
+export async function routeChat(
+  task: 'draft' | 'plan' | 'code' | 'review' | 'reasoning', 
+  prompt: string, 
+  opts: { system?: string, offline?: boolean, maxTokens?: number, preferred?: { provider: string, model: string } } = {}
+) {
   const t0 = Date.now();
   const cfg = loadProviders();
   if (!checkBudget(cfg.defaults.budget_day_usd)) throw new Error('daily budget exceeded');
@@ -44,7 +48,7 @@ export async function routeChat(task: 'draft' | 'plan' | 'code' | 'review' | 're
         const j: any = await res.json();
         const text = j.choices?.[0]?.message?.content || '';
         logUsage({ provider: step.provider, model: step.model, task, chars: prompt.length + text.length });
-
+        
         await recordSuccess(step.provider);
         return { text, via: `${step.provider}:${step.model}`, ms: Date.now() - t0 };
       } catch (e) {
@@ -58,8 +62,11 @@ export async function routeChat(task: 'draft' | 'plan' | 'code' | 'review' | 're
   throw lastErr || new Error('all providers failed');
 }
 
-// NEW: SSE Streaming Support
-export async function streamRouteChat(task: 'draft' | 'plan' | 'code' | 'review' | 'reasoning', prompt: string, opts: { system?: string, offline?: boolean, maxTokens?: number, preferred?: { provider: string, model: string } } = {}) {
+export async function streamRouteChat(
+  task: 'draft' | 'plan' | 'code' | 'review' | 'reasoning', 
+  prompt: string, 
+  opts: { system?: string, offline?: boolean, maxTokens?: number, preferred?: { provider: string, model: string } } = {}
+) {
   const t0 = Date.now();
   const cfg = loadProviders();
   if (!checkBudget(cfg.defaults.budget_day_usd)) throw new Error('daily budget exceeded');
@@ -72,18 +79,18 @@ export async function streamRouteChat(task: 'draft' | 'plan' | 'code' | 'review'
     try {
       const res = await fetchTimeout(`${step.baseUrl}/chat/completions`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${step.apiKey}`,
+        headers: { 
+          'Content-Type': 'application/json', 
+          'Authorization': `Bearer ${step.apiKey}`, 
           ...(step.extraHeaders || {}),
           'Accept': 'text/event-stream'
         },
-        body: JSON.stringify({
-          model: step.model,
-          messages: [{ role: 'system', content: opts.system || 'You are a senior app builder.' }, { role: 'user', content: prompt }],
-          max_tokens: opts.maxTokens || 1024,
+        body: JSON.stringify({ 
+          model: step.model, 
+          messages: [{ role: 'system', content: opts.system || 'You are a senior app builder.' }, { role: 'user', content: prompt }], 
+          max_tokens: opts.maxTokens || 1024, 
           temperature: 0.2,
-          stream: true
+          stream: true 
         })
       }, cfg.defaults.timeout_ms);
 
@@ -101,7 +108,6 @@ export async function streamRouteChat(task: 'draft' | 'plan' | 'code' | 'review'
 
 export async function routeEmbed(texts: string[]) {
   const cfg = loadProviders();
-  // always local first
   try {
     const base = cfg.providers['ollama-local'].baseUrl.replace('/v1', '');
     const res = await fetchTimeout(`${base}/api/embed`, {
@@ -110,12 +116,11 @@ export async function routeEmbed(texts: string[]) {
     }, 15000);
     if (res.ok) {
       const j: any = await res.json();
-      // ollama /api/embed returns {embeddings: [...]} or {embedding:...}
       if (j.embeddings) return j.embeddings as number[][];
       if (j.embedding) return [j.embedding as number[]];
     }
   } catch { }
-  // OpenAI-compatible fallback
+  
   const chain = resolveChain(cfg, 'embed');
   for (const s of chain) {
     if (s.provider === 'ollama-local') continue;
@@ -129,7 +134,6 @@ export async function routeEmbed(texts: string[]) {
       return j.data.map((d: any) => d.embedding);
     } catch { continue; }
   }
-  // deterministic offline fallback so dev/tests never block
   return texts.map(t => hashEmbed(t));
 }
 

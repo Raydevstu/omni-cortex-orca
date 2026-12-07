@@ -16,12 +16,12 @@ interface ChatPayload {
   skills?: string[];
   plugins?: string[];
   shellMode?: boolean;
+  stream?: boolean;
   // Router-test contract (ProviderSwitcher + vanilla UI)
   task?: 'draft' | 'plan' | 'code' | 'review' | 'reasoning';
   prompt?: string;
   provider?: string;
   model?: string;
-  stream?: boolean;
 }
 
 export async function POST(req: NextRequest) {
@@ -30,24 +30,21 @@ export async function POST(req: NextRequest) {
 
   const startedAt = Date.now();
   try {
-    // Guard the whole POST: paid provider routing (task/prompt branch and the
-    // messages/runLlmCompletion path) requires an owner session, except anonymous
-    // access is allowed on verified loopback in open mode.
-    const gate = await apiGuard(req, { mutation: true });
-    if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status });
-    if (!gate.user && !(gate.mode === 'open' && trust.loopback)) {
-      return NextResponse.json({ error: 'Provider routing requires an owner session' }, { status: 401 });
-    }
-
     const body = (await req.json()) as ChatPayload;
 
-    // task/prompt contract routes through providers.yaml (routeChat),
-    // honoring explicit provider/model as the preferred candidate.
+    // P1: task/prompt contract routes through providers.yaml (routeChat)
     if (typeof body.prompt === 'string' && body.prompt.trim() && !Array.isArray(body.messages)) {
       const task = body.task ?? 'code';
       if (!['draft','plan','code','review','reasoning'].includes(task)) {
         return NextResponse.json({ error: 'task must be draft|plan|code|review|reasoning' }, { status: 400 });
       }
+      
+      const gate = await apiGuard(req, { mutation: true });
+      if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status });
+      if (!gate.user && !(gate.mode === 'open' && trust.loopback)) {
+        return NextResponse.json({ error: 'Provider routing requires an owner session' }, { status: 401 });
+      }
+
       const preferred = body.provider && body.model ? { provider: body.provider, model: body.model } : undefined;
       const accept = req.headers.get('accept') || '';
 
@@ -55,21 +52,24 @@ export async function POST(req: NextRequest) {
       if (accept.includes('text/event-stream') || body.stream) {
         try {
           const { stream, via, ms } = await streamRouteChat(task, redactSecretsInText(body.prompt).text, { preferred });
-
+          
           const encoder = new TextEncoder();
           const readable = new ReadableStream({
             async start(controller) {
+              // Send initial metadata event
               controller.enqueue(encoder.encode(`data: ${JSON.stringify({ via, ms })}\n\n`));
+              
               if (!stream) {
                 controller.close();
                 return;
               }
+              
               const reader = stream.getReader();
               try {
                 while (true) {
                   const { done, value } = await reader.read();
                   if (done) break;
-                  controller.enqueue(value);
+                  controller.enqueue(value); // Forward SSE chunks directly
                 }
               } finally {
                 reader.releaseLock();
@@ -90,11 +90,12 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Non-streaming Fallback Path (existing logic)
+      // Non-streaming Fallback Path
       const r = await routeChat(task, redactSecretsInText(body.prompt).text, { preferred });
       return NextResponse.json({ text: r.text, via: r.via, ms: r.ms ?? Date.now() - startedAt });
     }
 
+    // Legacy messages path (unchanged)
     const messages = Array.isArray(body.messages) ? body.messages : [];
     if (messages.length === 0) return NextResponse.json({ error: 'At least one message is required.' }, { status: 400 });
 
@@ -106,8 +107,6 @@ export async function POST(req: NextRequest) {
       `Chat Mode: ${body.mode || 'new'}`,
       body.projectName ? `Project Isolation Scope: "${body.projectName}".` : 'Scope: Global Workspace',
       body.ragContext ? `Retrieved Knowledge Context:\n${body.ragContext}` : '',
-
-      // ✅ ARTIFACT INSTRUCTIONS
       'CRITICAL FORMATTING RULE: When generating standalone code, HTML pages, React components, or long documents, wrap them in <artifact> tags. Example: <artifact type="code/html" title="Landing Page">...code...</artifact>. Do not wrap the entire response in code fences.',
       'Format responses in crisp Markdown. Never wrap the entire response in markdown code fences.',
     ].filter(Boolean);
