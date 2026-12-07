@@ -44,6 +44,12 @@
     "tool-results",
     "mini-services",
     "download",
-    "tests"
+    "tests",
+    "scripts",
+    "src/components/ui/badge",
+    "src/components/ui/button",
+    "src/components/ui/dropdown-menu",
+    "src/components/ui/navigation-menu",
+    "worktrees"
   ]
 }

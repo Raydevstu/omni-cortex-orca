@@ -1,4 +1,5 @@
 'use client'
+export const dynamic = 'force-dynamic'
 import { useEffect, useState } from 'react'
 import { useControlDeck } from '@/hooks/use-control-deck'
 import { KnowledgeGraph } from '@/components/knowledge-graph'
@@ -13,6 +14,10 @@ function safeCites(raw: unknown): string[] {
 }
 
 export default function KnowledgePage(){
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => setMounted(true), [])
+  if (!mounted) return <div className="p-6">Loading knowledge graph…</div>
+
   const {q,setQ,provider,model} = useControlDeck()
   const [input,setInput] = useState(q)
   const [data,setData] = useState<any>({graph:{nodes:[],links:[]},hits:[]})
