@@ -191,3 +191,75 @@ model ChatMessageDB {
 
   @@index([threadId])
 }
+
+// ==========================================
+// P2: Memory Graph Models (replaces store-sqlite.ts)
+// ==========================================
+
+enum MemoryScope {
+  global
+  project
+  session
+}
+
+enum MemoryType {
+  Project
+  Requirement
+  Decision
+  Pattern
+  Component
+  File
+  API
+  Error
+  Fix
+  UserPref
+}
+
+enum EdgeRel {
+  IMPLEMENTS
+  DEPENDS_ON
+  FIXED_BY
+  SUPERSEDES
+  CONFLICTS_WITH
+  TESTED_BY
+}
+
+model MemoryNode {
+  id          String       @id
+  scope       MemoryScope
+  project     String?
+  type        MemoryType
+  content     String
+  entities    String       // JSON stringified array
+  cites       String       // JSON stringified array
+  embedding   String       // JSON stringified array of numbers (for hybrid retrieval)
+  createdAt   Int
+  updatedAt   Int
+  usageCount  Int          @default(0)
+  lastUsed    Int
+
+  // Graph relations
+  outgoingEdges MemoryEdge[] @relation("EdgeSource")
+  incomingEdges MemoryEdge[] @relation("EdgeDestination")
+
+  // Indexes for efficient recall and scoping
+  @@index([scope])
+  @@index([project])
+  @@index([type])
+  @@index([updatedAt(sort: Desc)])
+}
+
+model MemoryEdge {
+  src       String
+  dst       String
+  rel       EdgeRel
+  createdAt Int
+
+  // Bidirectional relations with cascade delete for graph integrity
+  srcNode   MemoryNode @relation("EdgeSource", fields: [src], references: [id], onDelete: Cascade)
+  dstNode   MemoryNode @relation("EdgeDestination", fields: [dst], references: [id], onDelete: Cascade)
+
+  @@id([src, dst, rel])
+  @@index([src])
+  @@index([dst])
+}
