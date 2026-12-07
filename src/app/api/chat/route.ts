@@ -29,21 +29,23 @@ export async function POST(req: NextRequest) {
 
   const startedAt = Date.now();
   try {
+    // Guard the whole POST: paid provider routing (task/prompt branch and the
+    // messages/runLlmCompletion path) requires an owner session, except anonymous
+    // access is allowed on verified loopback in open mode.
+    const gate = await apiGuard(req, { mutation: true });
+    if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status });
+    if (!gate.user && !(gate.mode === 'open' && trust.loopback)) {
+      return NextResponse.json({ error: 'Provider routing requires an owner session' }, { status: 401 });
+    }
+
     const body = (await req.json()) as ChatPayload;
 
-    // P1 step 1: task/prompt contract routes through providers.yaml (routeChat),
+    // task/prompt contract routes through providers.yaml (routeChat),
     // honoring explicit provider/model as the preferred candidate.
     if (typeof body.prompt === 'string' && body.prompt.trim() && !Array.isArray(body.messages)) {
       const task = body.task ?? 'code';
       if (!['draft','plan','code','review','reasoning'].includes(task)) {
         return NextResponse.json({ error: 'task must be draft|plan|code|review|reasoning' }, { status: 400 });
-      }
-      const gate = await apiGuard(req, { mutation: true });
-      if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status });
-      // In enforced mode, require a signed-in session before routing to paid providers.
-      // In open mode (no accounts yet) anonymous access is preserved as before.
-      if (gate.mode === 'enforced' && !gate.user) {
-        return NextResponse.json({ error: 'Authentication required — sign in to use provider routing' }, { status: 401 });
       }
       const preferred = body.provider && body.model ? { provider: body.provider, model: body.model } : undefined;
       const r = await routeChat(task, redactSecretsInText(body.prompt).text, { preferred });
