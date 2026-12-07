@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { loadProviders, resolveChain } from './registry';
 import { logUsage, checkBudget } from './budget';
+import { checkCircuit, recordSuccess, recordFailure } from '@/lib/circuit-breaker';
 
 async function fetchTimeout(url: string, init: any, ms: number) {
   const c = new AbortController();
@@ -15,22 +16,87 @@ export async function routeChat(task: 'draft' | 'plan' | 'code' | 'review' | 're
   if (!checkBudget(cfg.defaults.budget_day_usd)) throw new Error('daily budget exceeded');
   const chain = resolveChain(cfg, task, opts);
   let lastErr: any;
+
   for (const step of chain) {
     if (!step.baseUrl) continue;
+    if (!(await checkCircuit(step.provider))) continue;
+
+    let attempts = 0;
+    const maxRetries = 2;
+
+    while (attempts <= maxRetries) {
+      try {
+        const res = await fetchTimeout(`${step.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${step.apiKey}`, ...(step.extraHeaders || {}) },
+          body: JSON.stringify({ model: step.model, messages: [{ role: 'system', content: opts.system || 'You are a senior app builder.' }, { role: 'user', content: prompt }], max_tokens: opts.maxTokens || 1024, temperature: 0.2 })
+        }, cfg.defaults.timeout_ms);
+
+        if (!res.ok) {
+          if ([429, 500, 502, 503, 504].includes(res.status) && attempts < maxRetries) {
+            attempts++;
+            await new Promise(r => setTimeout(r, Math.pow(2, attempts) * 1000));
+            continue;
+          }
+          throw new Error(`${step.provider}:${step.model} ${res.status}`);
+        }
+
+        const j: any = await res.json();
+        const text = j.choices?.[0]?.message?.content || '';
+        logUsage({ provider: step.provider, model: step.model, task, chars: prompt.length + text.length });
+
+        await recordSuccess(step.provider);
+        return { text, via: `${step.provider}:${step.model}`, ms: Date.now() - t0 };
+      } catch (e) {
+        lastErr = e;
+        attempts++;
+        if (attempts <= maxRetries) await new Promise(r => setTimeout(r, Math.pow(2, attempts) * 1000));
+      }
+    }
+    await recordFailure(step.provider);
+  }
+  throw lastErr || new Error('all providers failed');
+}
+
+// NEW: SSE Streaming Support
+export async function streamRouteChat(task: 'draft' | 'plan' | 'code' | 'review' | 'reasoning', prompt: string, opts: { system?: string, offline?: boolean, maxTokens?: number, preferred?: { provider: string, model: string } } = {}) {
+  const t0 = Date.now();
+  const cfg = loadProviders();
+  if (!checkBudget(cfg.defaults.budget_day_usd)) throw new Error('daily budget exceeded');
+  const chain = resolveChain(cfg, task, opts);
+
+  for (const step of chain) {
+    if (!step.baseUrl) continue;
+    if (!(await checkCircuit(step.provider))) continue;
+
     try {
       const res = await fetchTimeout(`${step.baseUrl}/chat/completions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${step.apiKey}`, ...(step.extraHeaders || {}) },
-        body: JSON.stringify({ model: step.model, messages: [{ role: 'system', content: opts.system || 'You are a senior app builder.' }, { role: 'user', content: prompt }], max_tokens: opts.maxTokens || 1024, temperature: 0.2 })
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${step.apiKey}`,
+          ...(step.extraHeaders || {}),
+          'Accept': 'text/event-stream'
+        },
+        body: JSON.stringify({
+          model: step.model,
+          messages: [{ role: 'system', content: opts.system || 'You are a senior app builder.' }, { role: 'user', content: prompt }],
+          max_tokens: opts.maxTokens || 1024,
+          temperature: 0.2,
+          stream: true
+        })
       }, cfg.defaults.timeout_ms);
+
       if (!res.ok) throw new Error(`${step.provider}:${step.model} ${res.status}`);
-      const j: any = await res.json();
-      const text = j.choices?.[0]?.message?.content || '';
-      logUsage({ provider: step.provider, model: step.model, task, chars: prompt.length + text.length });
-      return { text, via: `${step.provider}:${step.model}`, ms: Date.now() - t0 };
-    } catch (e) { lastErr = e; continue; }
+
+      await recordSuccess(step.provider);
+      return { stream: res.body, via: `${step.provider}:${step.model}`, ms: Date.now() - t0 };
+    } catch (e) {
+      await recordFailure(step.provider);
+      continue;
+    }
   }
-  throw lastErr || new Error('all providers failed');
+  throw new Error('all providers failed');
 }
 
 export async function routeEmbed(texts: string[]) {

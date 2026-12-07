@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { apiGuard, checkTrustedRequest } from '@/lib/auth';
 import { resolveServerModel, runLlmCompletion } from '@/lib/llm';
 import { redactSecretsInText } from '@/lib/privacy-redactor';
-import { routeChat } from '@/providers/router';
+import { routeChat, streamRouteChat } from '@/providers/router';
 
 interface ChatPayload {
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
@@ -21,6 +21,7 @@ interface ChatPayload {
   prompt?: string;
   provider?: string;
   model?: string;
+  stream?: boolean;
 }
 
 export async function POST(req: NextRequest) {
@@ -48,6 +49,48 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'task must be draft|plan|code|review|reasoning' }, { status: 400 });
       }
       const preferred = body.provider && body.model ? { provider: body.provider, model: body.model } : undefined;
+      const accept = req.headers.get('accept') || '';
+
+      // SSE Streaming Path
+      if (accept.includes('text/event-stream') || body.stream) {
+        try {
+          const { stream, via, ms } = await streamRouteChat(task, redactSecretsInText(body.prompt).text, { preferred });
+
+          const encoder = new TextEncoder();
+          const readable = new ReadableStream({
+            async start(controller) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ via, ms })}\n\n`));
+              if (!stream) {
+                controller.close();
+                return;
+              }
+              const reader = stream.getReader();
+              try {
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  controller.enqueue(value);
+                }
+              } finally {
+                reader.releaseLock();
+                controller.close();
+              }
+            }
+          });
+
+          return new Response(readable, {
+            headers: {
+              'Content-Type': 'text/event-stream',
+              'Cache-Control': 'no-cache',
+              'Connection': 'keep-alive',
+            },
+          });
+        } catch (err) {
+          return NextResponse.json({ error: err instanceof Error ? err.message : 'Streaming failed' }, { status: 500 });
+        }
+      }
+
+      // Non-streaming Fallback Path (existing logic)
       const r = await routeChat(task, redactSecretsInText(body.prompt).text, { preferred });
       return NextResponse.json({ text: r.text, via: r.via, ms: r.ms ?? Date.now() - startedAt });
     }
