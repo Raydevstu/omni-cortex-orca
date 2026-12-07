@@ -53,5 +53,15 @@ server.log
 # Phase 1 memory store (runtime artifacts)
 store/*.db
 store/usage.jsonl
+# Committed SQLite DBs — never commit database files
+db/*.db
+db/*.db-*
+db/*.bak*
+*.sqlite
+*.sqlite-*
+# Prisma scratch DBs — never commit
+prisma/db/*.db
+prisma/db/*.db-*
+prisma/db/*.bak*
 # Skills directory
 /skills/

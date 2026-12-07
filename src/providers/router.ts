@@ -9,7 +9,8 @@ async function fetchTimeout(url: string, init: any, ms: number) {
   finally { clearTimeout(t); }
 }
 
-export async function routeChat(task: 'draft' | 'plan' | 'code' | 'review' | 'reasoning', prompt: string, opts: { system?: string, offline?: boolean, maxTokens?: number } = {}) {
+export async function routeChat(task: 'draft' | 'plan' | 'code' | 'review' | 'reasoning', prompt: string, opts: { system?: string, offline?: boolean, maxTokens?: number, preferred?: { provider: string, model: string } } = {}) {
+  const t0 = Date.now();
   const cfg = loadProviders();
   if (!checkBudget(cfg.defaults.budget_day_usd)) throw new Error('daily budget exceeded');
   const chain = resolveChain(cfg, task, opts);
@@ -26,7 +27,7 @@ export async function routeChat(task: 'draft' | 'plan' | 'code' | 'review' | 're
       const j: any = await res.json();
       const text = j.choices?.[0]?.message?.content || '';
       logUsage({ provider: step.provider, model: step.model, task, chars: prompt.length + text.length });
-      return { text, via: `${step.provider}:${step.model}` };
+      return { text, via: `${step.provider}:${step.model}`, ms: Date.now() - t0 };
     } catch (e) { lastErr = e; continue; }
   }
   throw lastErr || new Error('all providers failed');

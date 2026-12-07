@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { checkTrustedRequest } from '@/lib/auth';
 import { resolveServerModel, runLlmCompletion } from '@/lib/llm';
 import { redactSecretsInText } from '@/lib/privacy-redactor';
+import { routeChat } from '@/providers/router';
 
 interface ChatPayload {
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
@@ -15,6 +16,11 @@ interface ChatPayload {
   skills?: string[];
   plugins?: string[];
   shellMode?: boolean;
+  // Router-test contract (ProviderSwitcher + vanilla UI)
+  task?: 'draft' | 'plan' | 'code' | 'review' | 'reasoning';
+  prompt?: string;
+  provider?: string;
+  model?: string;
 }
 
 export async function POST(req: NextRequest) {
@@ -24,6 +30,19 @@ export async function POST(req: NextRequest) {
   const startedAt = Date.now();
   try {
     const body = (await req.json()) as ChatPayload;
+
+    // P1 step 1: task/prompt contract routes through providers.yaml (routeChat),
+    // honoring explicit provider/model as the preferred candidate.
+    if (typeof body.prompt === 'string' && body.prompt.trim() && !Array.isArray(body.messages)) {
+      const task = body.task ?? 'code';
+      if (!['draft','plan','code','review','reasoning'].includes(task)) {
+        return NextResponse.json({ error: 'task must be draft|plan|code|review|reasoning' }, { status: 400 });
+      }
+      const preferred = body.provider && body.model ? { provider: body.provider, model: body.model } : undefined;
+      const r = await routeChat(task, redactSecretsInText(body.prompt).text, { preferred });
+      return NextResponse.json({ text: r.text, via: r.via, ms: r.ms ?? Date.now() - startedAt });
+    }
+
     const messages = Array.isArray(body.messages) ? body.messages : [];
     if (messages.length === 0) return NextResponse.json({ error: 'At least one message is required.' }, { status: 400 });
 
@@ -38,7 +57,6 @@ export async function POST(req: NextRequest) {
 
       // ✅ ARTIFACT INSTRUCTIONS
       'CRITICAL FORMATTING RULE: When generating standalone code, HTML pages, React components, or long documents, wrap them in <artifact> tags. Example: <artifact type="code/html" title="Landing Page">...code...</artifact>. Do not wrap the entire response in code fences.',
-
       'Format responses in crisp Markdown. Never wrap the entire response in markdown code fences.',
     ].filter(Boolean);
 

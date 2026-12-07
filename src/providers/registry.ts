@@ -27,15 +27,17 @@ function matchRule(cond: string, ctx: Record<string, string | boolean>) {
   });
 }
 
-export function resolveChain(cfg: any, task: string, opts: { offline?: boolean } = {}): ResolvedStep[] {
+export function resolveChain(cfg: any, task: string, opts: { offline?: boolean; preferred?: { provider: string; model: string } } = {}): ResolvedStep[] {
   const ctx = { task, offline: !!opts.offline };
   const hit = (cfg.routing.rules || []).find((r: any) => matchRule(r.if, ctx as any));
   const picks: string[] = [];
+  if (opts.preferred?.provider && opts.preferred?.model) picks.push(`${opts.preferred.provider}:${opts.preferred.model}`);
   if (hit) picks.push(hit.use);
   for (const f of cfg.routing.fallback_chain || []) if (!picks.includes(f)) picks.push(f);
 
   return picks.map(pick => {
-    const [prov, model] = pick.split(':');
+    const [prov, ...rest] = pick.split(':');
+    const model = rest.join(':');
     const pc = cfg.providers[prov];
     if (!pc) throw new Error(`unknown provider ${prov}`);
     return { provider: prov, model, baseUrl: pc.baseUrl, apiKey: pc.apiKey, extraHeaders: pc.extraHeaders };

@@ -8,26 +8,56 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 
+function safeCites(raw: unknown): string[] {
+  try { const v = JSON.parse(String(raw ?? '[]')); return Array.isArray(v) ? v : [] } catch { return [] }
+}
+
 export default function KnowledgePage(){
   const {q,setQ,provider,model} = useControlDeck()
   const [input,setInput] = useState(q)
-  const [data,setData] = useState<any>({nodes:[],links:[],hits:[]})
+  const [data,setData] = useState<any>({graph:{nodes:[],links:[]},hits:[]})
   const [sel,setSel] = useState<any>(null)
+  const [loading,setLoading] = useState(true)
+  const [error,setError] = useState<string|null>(null)
+  const [mutating,setMutating] = useState(false)
 
-  async function load(query:string){
-    const r = await fetch(`/api/memory/search?q=${encodeURIComponent(query)}&k=12`).then(r=>r.json())
-    setData(r)
+  async function load(query:string, silent=false){
+    if(!silent) setLoading(true)
+    try{
+      const res = await fetch(`/api/memory/search?q=${encodeURIComponent(query)}&k=12`)
+      if(!res.ok){ const e = await res.json().catch(()=>({})); throw new Error(e.error || `HTTP ${res.status}`) }
+      setData(await res.json()); setError(null)
+    }catch(e){ setError(e instanceof Error ? e.message : 'Failed to load graph') }
+    finally{ if(!silent) setLoading(false) }
   }
   useEffect(()=>{load(q)},[])
-  useEffect(()=>{ // live refresh when agents write
-    const t = setInterval(()=>{if(document.visibilityState==='visible') load(q)}, 8000)
+  useEffect(()=>{ // live refresh when agents write (silent: no spinner flicker)
+    const t = setInterval(()=>{if(document.visibilityState==='visible') load(q, true)}, 8000)
     return ()=>clearInterval(t)
   },[q])
 
   async function select(id:string){
-    const r = await fetch(`/api/memory/node/${id}`).then(r=>r.json())
-    setSel({id, ...r})
+    try{
+      const res = await fetch(`/api/memory/node/${id}`)
+      if(!res.ok){ const e = await res.json().catch(()=>({})); throw new Error(e.error || `HTTP ${res.status}`) }
+      setSel({id, ...(await res.json())})
+    }catch(e){ setError(e instanceof Error ? e.message : 'Failed to load node') }
   }
+
+  async function mutate(action:'promote'|'forget'){
+    if(!sel || mutating) return
+    setMutating(true)
+    try{
+      const res = await fetch(`/api/memory/node/${sel.id}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})})
+      if(!res.ok){ const e = await res.json().catch(()=>({})); throw new Error(e.error || `HTTP ${res.status}`) }
+      if(action==='forget') setSel(null)
+      await load(q, true)
+    }catch(e){ setError(e instanceof Error ? e.message : `Failed to ${action}`) }
+    finally{ setMutating(false) }
+  }
+
+  const nodes = data.graph?.nodes || []
+  const cites = sel ? safeCites(sel.node?.cites) : []
 
   return <div className="p-6 grid grid-cols-[300px_1fr_320px] gap-4 max-lg:grid-cols-1">
     <div className="space-y-4">
@@ -36,11 +66,20 @@ export default function KnowledgePage(){
     </div>
     <Card className="p-4">
       <div className="flex gap-2 mb-3">
-        <Input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){setQ(input); load(input)}}} placeholder="recall... e.g. funnel decision, auth fix"/>
-        <Button onClick={()=>{setQ(input); load(input)}}>Recall</Button>
+        <Input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){setQ(input); load(input)}}} placeholder="recall... e.g. funnel decision, auth fix" aria-label="Recall query"/>
+        <Button onClick={()=>{setQ(input); load(input)}} disabled={loading}>Recall</Button>
       </div>
-      <KnowledgeGraph nodes={data.graph?.nodes||[]} links={data.graph?.links||[]} onSelect={select}/>
-      <div className="flex gap-2 mt-2 flex-wrap">{data.hits?.slice(0,6).map((h:any)=><Badge key={h.id} variant="outline" className="cursor-pointer" onClick={()=>select(h.id)}>{h.type}: {h.content.slice(0,28)}</Badge>)}</div>
+      {error && <div role="alert" className="mb-3 text-sm text-red-400 border border-red-500/30 rounded p-2">{error} <Button size="sm" variant="outline" className="ml-2" onClick={()=>load(q)}>Retry</Button></div>}
+      {loading ? <div className="h-[520px] flex items-center justify-center text-sm opacity-50">Loading graph…</div>
+        : nodes.length===0 ? <div className="h-[520px] flex items-center justify-center text-sm opacity-50">No memories yet. Agents write here via orca-memory remember.</div>
+        : <KnowledgeGraph nodes={nodes} links={data.graph?.links||[]} onSelect={select}/>}
+      <div className="flex gap-2 mt-2 flex-wrap">
+        {data.hits?.slice(0,6).map((h:any)=>(
+          <button key={h.id} type="button" onClick={()=>select(h.id)} className="focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-400 rounded-full">
+            <Badge variant="outline" className="cursor-pointer">{h.type}: {h.content.slice(0,28)}</Badge>
+          </button>
+        ))}
+      </div>
     </Card>
     <Card className="p-4 h-fit">
       <div className="text-xs font-bold tracking-widest opacity-60 mb-2">NODE DETAIL</div>
@@ -48,11 +87,11 @@ export default function KnowledgePage(){
       <div className="space-y-2 text-sm">
         <Badge>{sel.node?.type}</Badge>
         <div>{sel.node?.content}</div>
-        <div className="font-mono text-xs opacity-60">{JSON.parse(sel.node?.cites||'[]').join('\n')}</div>
-        <div className="text-xs">Neighbors: {sel.neighbors?.length}</div>
+        <div className="font-mono text-xs opacity-60 whitespace-pre-line">{cites.join('\n')}</div>
+        <div className="text-xs">Neighbors: {sel.neighbors?.length ?? 0}</div>
         <div className="flex gap-2">
-          <Button size="sm" onClick={()=>fetch(`/api/memory/node/${sel.id}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'promote'})}).then(()=>load(q))}>Promote to Pattern</Button>
-          <Button size="sm" variant="destructive" onClick={()=>fetch(`/api/memory/node/${sel.id}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'forget'})}).then(()=>{setSel(null); load(q)})}>Forget</Button>
+          <Button size="sm" disabled={mutating} onClick={()=>mutate('promote')}>Promote to Pattern</Button>
+          <Button size="sm" variant="destructive" disabled={mutating} onClick={()=>mutate('forget')}>Forget</Button>
         </div>
       </div>}
     </Card>

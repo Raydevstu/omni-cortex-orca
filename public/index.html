@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Omni Cortex — Knowledge Graph</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<style>
+  :root{
+    --bg:#0b0f19; --panel:#111827; --panel2:#1f2937; --line:#374151; --line2:#4b5563;
+    --txt:#e5e7eb; --mut:#9ca3af; --dim:#6b7280; --accent:#22d3ee; --gap:12px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt);padding:24px}
+  h2{font-size:18px;margin-bottom:8px}
+  .sec-h{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+  .sec-h h2{font-size:16px}
+  #kStatus{font-size:11px;color:var(--mut)}
+  .rule{height:1px;background:var(--line);margin:8px 0}
+  .grid{display:grid;grid-template-columns:280px 1fr 300px;gap:var(--gap);min-height:600px}
+  .card{background:var(--panel);border:1px solid var(--line2);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+  .card-h{padding:10px;border-bottom:1px solid var(--line2);display:flex;justify-content:space-between;align-items:center}
+  .card-h b{font-size:13px}
+  .sub{font-size:10px;color:var(--mut)}
+  .card-b{padding:10px;flex:1;overflow:auto;display:flex;flex-direction:column}
+  .ctl{margin-bottom:8px;font-size:12px}
+  .ctl label{display:block;margin-bottom:4px;color:var(--mut)}
+  select,input,textarea{width:100%;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;padding:6px 10px;color:var(--txt);font-size:12px;outline:none}
+  select{height:32px;appearance:none}
+  .kv{display:flex;justify-content:space-between;font-size:11px;color:var(--mut);margin:8px 0}
+  .btn{width:100%;padding:6px 10px;border:1px solid var(--line2);border-radius:7px;background:var(--panel2);color:var(--txt);cursor:pointer;font-size:12px}
+  .btn:hover{border-color:var(--accent)}
+  .btn-p{background:var(--accent);color:#000;border-color:var(--accent);font-weight:700}
+  .btn-p:hover{filter:brightness(1.1)}
+  .btn-bad{background:#4a1a24;color:#ffb0b0;border-color:#7a2e3e}
+  .chips{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .chip{padding:4px 10px;border:1px solid var(--line2);border-radius:12px;background:var(--panel2);color:var(--txt);font-size:11px;cursor:pointer}
+  .chip.on{border-color:var(--accent);color:var(--accent)}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--mut);word-break:break-word}
+  .badge{font-size:10px;padding:2px 7px;border-radius:10px;border:1px solid var(--line2);color:var(--mut);display:inline-block;margin-bottom:6px}
+  #ch-knowledge{height:520px;width:100%}
+  #kHits{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+  #kFrame{display:none;width:100%;height:520px;border:0;border-radius:10px}
+  #kDetail{font-size:12.5px;color:var(--mut)}
+  #kDetail p{margin:10px 0;color:var(--txt);white-space:pre-wrap;word-break:break-word}
+  textarea#kNew{resize:vertical;min-height:44px}
+  .remember-h{font-size:10px;font-weight:800;letter-spacing:.12em;color:var(--mut);margin-bottom:8px}
+  .hint{font-size:10px;color:var(--dim);margin-top:6px}
+  #kTestOut{margin-top:8px;font-size:11px;color:var(--mut);word-break:break-word}
+</style>
+</head>
+<body>
+<h2>Omni Cortex · Knowledge Graph</h2>
+<div class="sec-h"><h2>Provider Router</h2><span id="kStatus">initializing…</span></div>
+<div class="rule"></div>
+<div class="kv"><span>API base</span><span id="oApi">:3000</span></div>
+<div class="ctl"><label>Provider</label><select id="kProvider"></select></div>
+<div class="ctl"><label>Model</label><select id="kModel"></select></div>
+<div class="ctl"><label>Task</label><select id="kTask">
+  <option>code</option><option>plan</option><option>draft</option><option>review</option><option>reasoning</option><option>embed</option><option>research</option>
+</select></div>
+<div class="kv"><span>Budget</span><span id="kUsage">—</span></div>
+<button class="btn btn-p" id="kTest">Test route</button>
+<div id="kTestOut" class="mono"></div>
+
+<div class="grid" style="margin-top:24px">
+  <div class="card">
+    <div class="card-h"><b>Memory Graph</b><span class="sub">click node for detail</span></div>
+    <div class="card-b" style="flex-direction:column">
+      <div class="ctl" style="margin-bottom:6px">
+        <input id="kq" placeholder="recall… e.g. funnel decision, auth fix">
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="btn btn-p" id="kGo" style="width:auto;flex:none">Recall</button>
+      </div>
+      <div id="ch-knowledge"></div>
+      <div id="kHits"></div>
+      <iframe id="kFrame" title="knowledge"></iframe>
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-h"><b>Node Detail</b></div>
+    <div class="card-b">
+      <div id="kDetail">Click a node. Promote / Forget writes to the same shared DB as the Next.js UI.</div>
+      <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+        <div class="remember-h">+ REMEMBER · WRITE TO GRAPH</div>
+        <textarea id="kNew" rows="2" placeholder="e.g. Use ECharts funnel, not D3 — faster for 8 regions"></textarea>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px">
+          <select id="kNewType">
+            <option selected>Decision</option><option>Requirement</option><option>Pattern</option><option>Error</option><option>Fix</option><option>File</option>
+          </select>
+          <select id="kNewScope">
+            <option selected>project</option><option>global</option><option>session</option>
+          </select>
+        </div>
+        <input id="kNewCites" placeholder="cites: app/deals/page.tsx:12 (optional)" style="margin-top:6px;height:30px">
+        <button class="btn btn-p" id="kRememberBtn" style="width:100%;margin-top:8px;height:32px">Remember → graph</button>
+        <div class="hint">Ctrl+Enter to save · shared DB via /api/memory/remember</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const API_BASE = 'http://localhost:3000'
+const $ = id => document.getElementById(id)
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[c]))
+const KCOLORS = {Decision:'#22d3ee',Requirement:'#a78bfa',Fix:'#4ade80',Error:'#ff2e63',Pattern:'#ffb020',File:'#38bdf8',Component:'#f472b6',API:'#2dd4bf'}
+let chart = null, mode = 'native', apiBase = API_BASE
+
+function toast(msg){ const el = $('kTestOut'); el.textContent = msg; setTimeout(()=>{if(el.textContent===msg) el.textContent=''}, 3000) }
+
+async function loadProviders(){
+  try{
+    const cfg = await fetch(apiBase + '/api/providers').then(r => r.json())
+    $('oApi').textContent = ':' + (new URL(apiBase).port || '3000')
+    $('kStatus').textContent = `live · ${Object.keys(cfg.providers).length} providers · $${cfg.usage.usd.toFixed(4)}/$${cfg.usage.budget} · ${cfg.routing ? cfg.routing.rules?.length + ' rules' : ''}`
+    $('kUsage').textContent = `$${cfg.usage.usd.toFixed(4)} / $${cfg.usage.budget}`
+    const provs = Object.keys(cfg.providers).filter(k => k !== 'web' && k !== 'opencode')
+    const url = new URL(location.search)
+    const curProv = url.get('provider') || provs[0]
+    $('kProvider').innerHTML = provs.map(p => `<option ${p === curProv ? 'selected' : ''}>${p}</option>`).join('')
+    const fillModels = () => {
+      const pc = cfg.providers[$('kProvider').value]
+      const ms = pc.models.map(m => m.id)
+      const wantM = url.get('model') || ms[0]
+      $('kModel').innerHTML = ms.map(m => `<option ${m === wantM ? 'selected' : ''}>${m}</option>`).join('')
+      syncUrl()
+    }
+    $('kProvider').onchange = () => { fillModels(); if(mode==='frame') syncUrl() }
+    $('kModel').onchange = syncUrl
+    fillModels()
+  }catch(e){
+    $('kStatus').textContent = 'offline — start `npm run dev` on :3000'
+  }
+}
+
+function syncUrl(){
+  const u = new URL(location.href)
+  u.searchParams.set('provider', $('kProvider').value)
+  u.searchParams.set('model', $('kModel').value)
+  history.replaceState(null, '', u)
+  if(mode === 'frame'){
+    $('kFrame').src = apiBase + '/knowledge?provider=' + $('kProvider').value + '&model=' + encodeURIComponent($('kModel').value) + '&q=' + encodeURIComponent($('kq').value || '')
+  }
+}
+
+async function recall(q){
+  if(mode === 'frame'){ syncUrl(); return }
+  const j = await fetch(apiBase + '/api/memory/search?q=' + encodeURIComponent(q || '') + '&k=12').then(r => r.json())
+  $('kHits').innerHTML = (j.hits || []).slice(0, 6).map(h =>
+    `<button class="chip" data-kid="${esc(h.id)}">${esc(h.type)}: ${esc(h.content.slice(0, 28))}</button>`
+  ).join('')
+  if(!window.echarts) return
+  if(!chart) chart = echarts.init($('ch-knowledge'), 'dark')
+  chart.setOption({
+    backgroundColor: 'transparent',
+    tooltip: { formatter: p => `${p.data.type || ''}<br/><b>${(p.data.full || '').slice(0, 140)}</b>` },
+    series: [{
+      type: 'graph', layout: 'force', roam: true,
+      force: { repulsion: 220, edgeLength: 110 },
+      label: { color: '#93a2c4', fontSize: 10 },
+      lineStyle: { color: '#334155', width: 1 },
+      emphasis: { focus: 'adjacency' },
+      data: (j.graph.nodes || []).map(n => ({
+        id: n.id, name: n.name.slice(0, 24), full: n.full, type: n.type,
+        symbolSize: 14 + (n.score || 0.5) * 22,
+        itemStyle: { color: KCOLORS[n.type] || '#94a3b8', shadowBlur: 12, shadowColor: KCOLORS[n.type] || '#000' }
+      })),
+      links: (j.graph.links || []),
+    }],
+  })
+  chart.off('click')
+  chart.on('click', p => { if(p.data?.id) selectNode(p.data.id) })
+}
+
+async function selectNode(id){
+  const j = await fetch(apiBase + '/api/memory/node/' + id).then(r => r.json())
+  const node = j.node
+  const cites = node.cites ? JSON.parse(node.cites || '[]') : []
+  $('kDetail').innerHTML = `
+    <span class="badge" style="background:var(--panel2)">${esc(node.type)}</span>
+    <p>${esc(node.content)}</p>
+    <div class="mono">${cites.map(c => esc(c)).join('<br>')}</div>
+    <div style="font-size:11px;margin:8px 0">Neighbors: ${j.neighbors?.length || 0}</div>
+    <div style="display:flex;gap:6px">
+      <button class="btn btn-p" id="kProm" style="flex:1;height:30px;font-size:11px">Promote</button>
+      <button class="btn btn-bad" id="kForg" style="flex:1;height:30px;font-size:11px">Forget</button>
+    </div>`
+  $('kProm').onclick = () => fetch(apiBase + '/api/memory/node/' + id, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ action: 'promote' })
+  }).then(() => { toast('Promoted to Pattern'); recall($('kq').value) })
+  $('kForg').onclick = () => fetch(apiBase + '/api/memory/node/' + id, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ action: 'forget' })
+  }).then(() => { toast('Forgotten'); $('kDetail').innerHTML = 'Node forgotten.'; recall($('kq').value) })
+}
+
+$('kRememberBtn').onclick = async () => {
+  const content = $('kNew').value.trim()
+  if(!content){ toast('Write something first'); return }
+  const btn = $('kRememberBtn'); btn.textContent = 'Saving…'; btn.disabled = true
+  try{
+    const cites = $('kNewCites').value.trim() ? $('kNewCites').value.split(',').map(s => s.trim()) : ['vanilla-cortex:knowledge']
+    const entities = content.toLowerCase().split(/\W+/).filter(w => w.length > 3).slice(0, 6)
+    const r = await fetch(apiBase + '/api/memory/remember', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ content, type: $('kNewType').value, scope: $('kNewScope').value, cites, entities })
+    }).then(r => r.json())
+    if(!r.id) throw new Error('no id')
+    $('kNew').value = ''; $('kNewCites').value = ''
+    toast(`Remembered as ${$('kNewType').value} · ${r.id}`)
+    recall($('kq').value || '')
+    setTimeout(() => selectNode(r.id), 600)
+  }catch(e){ toast('Offline — start `npm run dev` on :3000') }
+  btn.textContent = 'Remember → graph'; btn.disabled = false
+}
+$('kNew').onkeydown = e => { if((e.ctrlKey || e.metaKey) && e.key === 'Enter') $('kRememberBtn').click() }
+
+$('kGo').onclick = () => recall($('kq').value)
+$('kq').onkeydown = e => { if(e.key === 'Enter') recall($('kq').value) }
+$('kHits').onclick = e => { const b = e.target.closest('[data-kid]'); if(b) selectNode(b.dataset.kid) }
+$('kTest').onclick = async () => {
+  $('kTestOut').textContent = '…'
+  const r = await fetch(apiBase + '/api/chat', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ task: $('kTask').value, prompt: 'Say OK + model id', provider: $('kProvider').value, model: $('kModel').value })
+  }).then(r => r.json())
+  $('kTestOut').textContent = `[${r.via} ${r.ms}ms] ${(r.text || r.error || '').slice(0, 140)}`
+}
+
+$('kq').value = new URLSearchParams(location.search).get('q') || 'funnel decision'
+loadProviders().then(() => recall($('kq').value))
+setInterval(() => { if(document.visibilityState === 'visible' && $('ch-knowledge')?.getBoundingClientRect().top < innerHeight) recall($('kq').value || '') }, 8000)
+</script>
+</body>
+</html>
