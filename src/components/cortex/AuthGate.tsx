@@ -186,6 +186,11 @@ export function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
               ? 'The first account becomes the workspace owner. Additional accounts can be invited later.'
               : 'Sessions last 7 days. CORTEX Harness · Agent Runtime Console.'}
           </p>
+          {!needsSetup && (
+            <p className="mt-2 text-center text-[11px] leading-relaxed text-zinc-400 dark:text-zinc-500">
+              Or <a href="/auth/pin" className="text-emerald-600 hover:text-emerald-500 dark:text-emerald-400 underline underline-offset-4">sign in with PIN</a>
+            </p>
+          )}
         </Card>
       </motion.div>
     </div>

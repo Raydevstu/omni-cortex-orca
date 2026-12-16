@@ -14,7 +14,7 @@ export const dynamic = 'force-dynamic';
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILURES = 5;
 const LOCKOUT_MS = 15 * 60 * 1000;
-const MIN_PIN_LENGTH = 6;
+const MIN_PIN_LENGTH = 4;
 const FAILURE_DELAY_MS = 400;
 
 interface PinLimiter {
